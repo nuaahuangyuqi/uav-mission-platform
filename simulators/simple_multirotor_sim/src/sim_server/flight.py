@@ -1,0 +1,316 @@
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from math import atan2, cos, dist, sin
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+
+Position = tuple[float, float, float]
+Status = Literal["RUNNING", "SUCCEEDED", "FAILED", "PREEMPTED"]
+SKILLS = ("TAKEOFF", "GOTO", "HOVER", "RTL", "LAND")
+CACHE_LIMIT = 200
+VERTICAL_TOLERANCE = 0.3
+
+
+class Params(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+
+class Takeoff(Params):
+    altitude: float = Field(gt=0)
+
+
+class Goto(Params):
+    x: float
+    y: float
+    z: float = Field(ge=0)
+    yaw: float | None = None
+    speed: float = Field(default=4.0, gt=0)
+
+
+class Hover(Params):
+    duration: float | None = Field(default=None, ge=0)
+
+
+class ReturnHome(Params):
+    return_altitude: float | None = Field(default=None, gt=0)
+
+
+class GroundPose(Params):
+    x: float
+    y: float
+    z: float = 0.0
+    yaw: float | None = None
+
+    @field_validator("z")
+    @classmethod
+    def require_ground(cls, z: float) -> float:
+        if z != 0.0:
+            raise ValueError("初始起飞点 z 须为 0")
+        return z
+
+
+class DroneConfiguration(Params):
+    initial_pose: GroundPose | None = None
+    payloads: list[str] | None = None
+    battery_pct: float = Field(default=100.0, ge=0, le=100)
+
+
+class FleetDroneConfiguration(DroneConfiguration):
+    drone_id: str = Field(min_length=1)
+
+
+class Command(BaseModel):
+    cmd_id: str
+    status: Status = "RUNNING"
+    progress: float = 0.0
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
+class Motion:
+    command: Command
+    skill: str
+    speed: float = 3.0
+    waypoints: deque[Position] = field(default_factory=deque)
+    duration: float | None = None
+    elapsed: float = 0.0
+    yaw: float | None = None
+    length: float = 0.0
+
+
+@dataclass
+class Drone:
+    drone_id: str
+    home: Position
+    position: Position
+    yaw: float = 0.0
+    home_yaw: float = 0.0
+    payloads: list[str] = field(default_factory=lambda: ["camera"])
+    velocity: Position = (0.0, 0.0, 0.0)
+    battery_pct: float = 100.0
+    motion: Motion | None = None
+    terminal: OrderedDict[str, Command] = field(default_factory=OrderedDict)
+
+    @property
+    def resting_status(self) -> Literal["HOVERING", "IDLE"]:
+        return "HOVERING" if self.position[2] > 0 else "IDLE"
+
+
+class Fleet:
+    def __init__(self, positions: dict[str, Position], time_scale: float) -> None:
+        self.drones = {key: Drone(key, point, point) for key, point in positions.items()}
+        self.time_scale = time_scale
+        self.sim_time = 0.0
+        self.event_index = 0
+        self.events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
+
+    def configure_drone(self, drone_id: str, config: DroneConfiguration) -> dict[str, Any]:
+        drone = self.drones.get(drone_id)
+        pose = config.initial_pose
+        home = (pose.x, pose.y, pose.z) if pose is not None else (drone.home if drone else (0.0, 0.0, 0.0))
+        yaw = (pose.yaw or 0.0) if pose is not None else (drone.home_yaw if drone else 0.0)
+        if drone is None:
+            drone = self.drones[drone_id] = Drone(drone_id, home, home)
+        self.emergency_stop(drone, "HOVER")
+        drone.home = drone.position = home
+        drone.home_yaw = drone.yaw = atan2(sin(yaw), cos(yaw))
+        drone.battery_pct = config.battery_pct
+        if config.payloads is not None:
+            drone.payloads = list(config.payloads)
+        return self._state(drone)
+
+    def configure_fleet(
+        self, drones: list[FleetDroneConfiguration], *, replace: bool = False,
+    ) -> list[dict[str, Any]]:
+        requested = {config.drone_id for config in drones}
+        if len(requested) != len(drones):
+            raise ValueError("批量配置包含重复的无人机 ID")
+        for config in drones:
+            self.configure_drone(config.drone_id, config)
+        if replace:
+            for drone_id in self.drones.keys() - requested:
+                self.emergency_stop(self.drones.pop(drone_id), "HOVER")
+        return self.states()
+
+    def states(self) -> list[dict[str, Any]]:
+        return [self._state(drone) for drone in self.drones.values()]
+
+    def _state(self, drone: Drone) -> dict[str, Any]:
+        motion = drone.motion
+        return {
+            "drone_id": drone.drone_id,
+            "status": ("RTL" if motion.skill == "RTL" else "EXECUTING") if motion else drone.resting_status,
+            "pose": self._pose(drone),
+            "battery_pct": drone.battery_pct,
+            "active_cmd_id": motion.command.cmd_id if motion else None,
+            "cmd_progress": motion.command.progress if motion else 0.0,
+            "capabilities": list(SKILLS),
+            "payloads": list(drone.payloads),
+        }
+
+    @staticmethod
+    def _pose(drone: Drone) -> dict[str, float]:
+        x, y, z = drone.position
+        return {"x": x, "y": y, "z": z, "yaw": drone.yaw}
+
+    def query(self, drone: Drone, cmd_id: str) -> Command | None:
+        if drone.motion is not None and drone.motion.command.cmd_id == cmd_id:
+            return drone.motion.command
+        return drone.terminal.get(cmd_id)
+
+    def execute(self, drone: Drone, cmd_id: str, skill: str, params: dict[str, Any]) -> Command:
+        existing = self.query(drone, cmd_id)
+        if existing is not None:
+            return existing
+        command = Command(cmd_id=cmd_id)
+        try:
+            motion = self._build_motion(drone, command, skill, params)
+        except (ValidationError, ValueError) as exc:
+            self._terminal(drone, command, "FAILED", str(exc))
+            return command
+        if drone.motion is not None:
+            current = drone.motion
+            if current.skill == "HOVER" and current.duration is None:
+                self._stop(drone, "PREEMPTED")
+            else:
+                self._terminal(drone, command, "FAILED", "无人机已有运行中指令")
+                return command
+        if motion is None:
+            self._terminal(drone, command, "SUCCEEDED")
+        else:
+            drone.motion = motion
+        return command
+
+    def cancel(self, drone: Drone, cmd_id: str) -> bool:
+        if drone.motion is not None:
+            if drone.motion.command.cmd_id != cmd_id:
+                return False
+            self._stop(drone, "PREEMPTED")
+        terminal = drone.terminal.get(cmd_id)
+        # 终态恰好先到时，飞机若已静止也可以安全交接。
+        return terminal is not None and terminal.status in {"SUCCEEDED", "PREEMPTED"}
+
+    def emergency_stop(self, drone: Drone, mode: Literal["HOVER", "RTL"]) -> None:
+        if drone.motion is not None:
+            self._stop(drone, "PREEMPTED")
+        drone.velocity = (0.0, 0.0, 0.0)
+        if mode == "RTL":
+            drone.motion = self._build_motion(drone, Command(cmd_id=uuid4().hex), "RTL", {})
+
+    def step(self, dt: float) -> None:
+        self.sim_time += dt
+        for drone in self.drones.values():
+            if drone.motion is not None:
+                self._advance(drone, drone.motion, dt)
+            if drone.position[2] > 0:
+                drone.battery_pct = max(0.0, drone.battery_pct - 0.08 * dt)
+
+    def _terminal(
+        self, drone: Drone, command: Command, status: Status, error: str | None = None,
+    ) -> None:
+        command.status = status
+        command.error = error
+        if status == "SUCCEEDED":
+            command.progress = 1.0
+        command.result = {"pose": self._pose(drone)}
+        drone.terminal[command.cmd_id] = command
+        if len(drone.terminal) > CACHE_LIMIT:
+            drone.terminal.popitem(last=False)
+        self.event_index += 1
+        self.events.append((self.event_index, {"drone_id": drone.drone_id, **command.model_dump()}))
+
+    def _stop(self, drone: Drone, status: Status) -> None:
+        assert drone.motion is not None
+        command = drone.motion.command
+        drone.motion = None
+        drone.velocity = (0.0, 0.0, 0.0)
+        self._terminal(drone, command, status)
+
+    @staticmethod
+    def _build_motion(
+        drone: Drone, command: Command, skill: str, params: dict[str, Any],
+    ) -> Motion | None:
+        x, y, z = drone.position
+        route: list[Position]
+        motion = Motion(command, skill)
+        if skill == "TAKEOFF":
+            altitude = Takeoff.model_validate(params).altitude
+            if z > 0 and z >= altitude - VERTICAL_TOLERANCE:
+                return None
+            route = [(x, y, altitude)]
+        elif skill == "GOTO":
+            target = Goto.model_validate(params)
+            motion.yaw = target.yaw
+            motion.speed = target.speed
+            route = [(target.x, target.y, target.z)]
+        elif skill == "HOVER":
+            motion.duration = Hover.model_validate(params).duration
+            return motion
+        elif skill == "RTL":
+            height = max(z, ReturnHome.model_validate(params).return_altitude or z)
+            home_x, home_y, home_z = drone.home
+            motion.yaw = drone.home_yaw
+            route = [(x, y, height), (home_x, home_y, height), (home_x, home_y, home_z)]
+        elif skill == "LAND":
+            Params.model_validate(params)
+            route = [(x, y, 0.0)]
+        else:
+            raise ValueError(f"未知技能 {skill}")
+        motion.waypoints.extend(route)
+        motion.length = sum(dist(left, right) for left, right in zip([drone.position, *route], route))
+        return motion
+
+    def _advance(self, drone: Drone, motion: Motion, dt: float) -> None:
+        if motion.skill == "HOVER":
+            motion.elapsed += dt
+            if motion.duration is not None and motion.elapsed >= motion.duration:
+                self._stop(drone, "SUCCEEDED")
+            elif motion.duration is not None:
+                motion.command.progress = motion.elapsed / motion.duration
+            return
+
+        budget = motion.speed * dt
+        start = drone.position
+        # 每帧可走过多个返航航段，剩余运动量仍受同一帧的速度预算约束。
+        while motion.waypoints:
+            target = motion.waypoints[0]
+            remaining = dist(drone.position, target)
+            if remaining > budget:
+                ratio = budget / remaining
+                x, y, z = drone.position
+                drone.position = (
+                    x + (target[0] - x) * ratio,
+                    y + (target[1] - y) * ratio,
+                    z + (target[2] - z) * ratio,
+                )
+                break
+            drone.position = motion.waypoints.popleft()
+            budget -= remaining
+
+        # 在速度预算内精确停到目标点，满足 GOTO 的水平和垂直误差门限。
+        if not motion.waypoints:
+            if motion.yaw is not None:
+                drone.yaw = atan2(sin(motion.yaw), cos(motion.yaw))
+            self._stop(drone, "SUCCEEDED")
+            return
+        x, y, z = drone.position
+        drone.velocity = ((x - start[0]) / dt, (y - start[1]) / dt, (z - start[2]) / dt)
+        points = [drone.position, *motion.waypoints]
+        remaining_path = sum(dist(left, right) for left, right in zip(points, points[1:]))
+        motion.command.progress = max(0.0, 1.0 - remaining_path / motion.length)
+
+
+def parse_positions(ids: list[str], overrides: dict[str, Any]) -> dict[str, Position]:
+    adapter = TypeAdapter(Position, config=ConfigDict(allow_inf_nan=False))
+    if set(overrides) - set(ids):
+        raise ValueError("初始坐标包含未配置的无人机 ID")
+    positions = {
+        drone_id: adapter.validate_python(overrides.get(drone_id, (float(index), 0.0, 0.0)))
+        for index, drone_id in enumerate(ids)
+    }
+    if any(point[2] != 0 for point in positions.values()):
+        raise ValueError("初始起飞点 z 须为 0")
+    return positions

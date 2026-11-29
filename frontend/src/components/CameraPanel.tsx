@@ -1,0 +1,81 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../api/client';
+import type { Drone } from '../types';
+import { online } from './ConsolePanels';
+import FloatingPanel from './FloatingPanel';
+import type { PanelState } from './FloatingPanel';
+import Icon from './Icon';
+
+const FRAME_INTERVAL_MS = 1000 / 3;
+
+export default function CameraPanel({ drones, panel, safeTop, onChange, onRaise }: {
+  drones: Drone[]; panel: PanelState; safeTop: number;
+  onChange: (values: Partial<PanelState>) => void; onRaise: () => void;
+}) {
+  const [selection, setSelection] = useState('');
+  const [kind, setKind] = useState<'rgb' | 'depth'>('rgb');
+  const [live, setLive] = useState(true);
+  const [frame, setFrame] = useState<{ source: string; url?: string; message?: string }>();
+  const pending = useRef<Promise<void>>();
+  const capturedSource = useRef<string>();
+  const available = drones.filter(online);
+  const droneId = available.find(drone => drone.drone_id === selection)?.drone_id ?? available[0]?.drone_id;
+  const visible = panel.open && !panel.folded;
+  const source = JSON.stringify([droneId, kind]);
+
+  useEffect(() => {
+    if (!visible || !droneId || (!live && capturedSource.current === source)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    async function pull(id: string) {
+      const started = performance.now();
+      try {
+        const image = await api.cameraFrame(id, kind, signal);
+        if (signal.aborted) return;
+        capturedSource.current = source;
+        setFrame(image
+          ? { source, url: URL.createObjectURL(image) }
+          : { source, message: '当前无人机未提供机载相机画面' });
+      } catch {
+        if (!signal.aborted) setFrame({ source, message: '暂时无法读取机载相机画面' });
+      }
+      if (live && !signal.aborted) {
+        timer = window.setTimeout(start, Math.max(0, FRAME_INTERVAL_MS - (performance.now() - started)));
+      }
+    }
+    function start() {
+      if (signal.aborted || !droneId) return;
+      // 切换通道和无人机时，也先等待上一个已取消的请求退出。
+      pending.current = Promise.resolve(pending.current).then(() => {
+        if (!signal.aborted) return pull(droneId);
+      });
+    }
+    start();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [visible, droneId, kind, live, source]);
+
+  useEffect(() => {
+    const url = frame?.url;
+    return () => { if (url) URL.revokeObjectURL(url); };
+  }, [frame?.url]);
+
+  const current = frame?.source === source ? frame : undefined;
+  return <FloatingPanel title="机载相机预览" icon={<Icon name="camera" />} dock="camera"
+    panel={panel} safeTop={safeTop} onChange={onChange} onRaise={onRaise}>
+    <div className="camera-panel-controls">
+      <label>无人机<select value={droneId ?? ''} disabled={!available.length} onChange={event => setSelection(event.target.value)}>
+        {!available.length && <option value="">暂无在线无人机</option>}
+        {available.map(drone => <option key={drone.drone_id}>{drone.drone_id}</option>)}
+      </select></label>
+      <label>画面<select value={kind} onChange={event => setKind(event.target.value === 'depth' ? 'depth' : 'rgb')}>
+        <option value="rgb">RGB</option><option value="depth">深度图</option>
+      </select></label>
+      <label className="camera-live"><input type="checkbox" checked={live} onChange={event => setLive(event.target.checked)} />实时刷新</label>
+    </div>
+    <div className="camera-preview">
+      {current?.url ? <img src={current.url} alt={droneId + (kind === 'rgb' ? ' RGB 画面' : ' 深度图')} />
+        : <p role="status">{droneId ? current?.message ?? '正在读取相机画面…' : '暂无在线无人机'}</p>}
+    </div>
+  </FloatingPanel>;
+}

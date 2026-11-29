@@ -1,0 +1,9 @@
+id: "patrol_area"
+name: "区域弓字形扫描"
+version: "1.2.0"
+category: "skill"
+entry_point: "plugin:PatrolArea"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+author: "UMP"
+description: "区域弓字形扫描"

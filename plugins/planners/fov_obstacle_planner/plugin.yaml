@@ -1,0 +1,10 @@
+id: "fov_obstacle_planner"
+name: "前倾相机避障规划器"
+version: "1.2.0"
+category: "planner"
+entry_point: "plugin:FovObstaclePlanner"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+supported_tasks: ["search_and_inspect"]
+author: "UMP"
+description: "编排前倾相机航带及避障转场，支持目标巡检、续扫和任务转交"

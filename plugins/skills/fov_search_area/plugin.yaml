@@ -1,0 +1,9 @@
+id: "fov_search_area"
+name: "前倾相机覆盖搜索"
+version: "1.2.0"
+category: "skill"
+entry_point: "plugin:FovSearchArea"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+author: "UMP"
+description: "根据相机视场计算航带并生成可续扫的绕障航点"

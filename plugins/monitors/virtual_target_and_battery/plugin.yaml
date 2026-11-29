@@ -1,0 +1,9 @@
+id: "virtual_target_and_battery"
+name: "目标发现与低电监控"
+version: "1.2.0"
+category: "monitor"
+entry_point: "plugin:VirtualTargetAndBattery"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+author: "UMP"
+description: "支持虚拟目标、RGB-D 目标发现与低电监控"

@@ -1,0 +1,10 @@
+id: "greedy_event_planner"
+name: "贪心事件规划器"
+version: "1.2.0"
+category: "planner"
+entry_point: "plugin:GreedyEventPlanner"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+supported_tasks: ["search_and_inspect"]
+author: "UMP"
+description: "贪心事件规划器"

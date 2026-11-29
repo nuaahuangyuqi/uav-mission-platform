@@ -1,0 +1,123 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from time import monotonic
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, WebSocket
+from pydantic import BaseModel, Field
+from starlette.websockets import WebSocketDisconnect
+
+from .flight import Command, Drone, DroneConfiguration, Fleet, FleetDroneConfiguration, Position
+
+PHYSICS_PERIOD = 1 / 20
+TELEMETRY_PERIOD = 1 / 5
+
+
+class CommandId(BaseModel):
+    cmd_id: str = Field(min_length=1)
+
+
+class ExecuteRequest(CommandId):
+    skill_name: str
+    params: dict[str, Any]
+
+
+class EmergencyRequest(BaseModel):
+    mode: Literal["HOVER", "RTL"]
+
+
+class FleetConfiguration(BaseModel):
+    drones: list[FleetDroneConfiguration]
+    replace: bool = False
+
+
+async def advance_fleet(fleet: Fleet) -> None:
+    previous = monotonic()
+    while True:
+        await asyncio.sleep(PHYSICS_PERIOD)
+        current = monotonic()
+        fleet.step((current - previous) * fleet.time_scale)
+        previous = current
+
+
+def create_app(positions: dict[str, Position], time_scale: float) -> FastAPI:
+    fleet = Fleet(positions, time_scale)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        ticker = asyncio.create_task(advance_fleet(fleet))
+        try:
+            yield
+        finally:
+            ticker.cancel()
+            with suppress(asyncio.CancelledError):
+                await ticker
+
+    app = FastAPI(title="Simple Multirotor Simulator", version="1.2.0", lifespan=lifespan)
+
+    def require_drone(drone_id: str) -> Drone:
+        drone = fleet.drones.get(drone_id)
+        if drone is None:
+            raise HTTPException(404, f"未知无人机 {drone_id}")
+        return drone
+
+    @app.get("/drones")
+    async def list_drones() -> list[dict[str, Any]]:
+        return fleet.states()
+
+    @app.post("/drones/{drone_id}/configure")
+    async def configure_drone(drone_id: str, request: DroneConfiguration) -> dict[str, Any]:
+        return fleet.configure_drone(drone_id, request)
+
+    @app.post("/drones/configure")
+    async def configure_fleet(request: FleetConfiguration) -> list[dict[str, Any]]:
+        try:
+            return fleet.configure_fleet(request.drones, replace=request.replace)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/drones/{drone_id}/skill/execute")
+    async def execute(drone_id: str, request: ExecuteRequest) -> Command:
+        return fleet.execute(require_drone(drone_id), request.cmd_id, request.skill_name, request.params)
+
+    @app.post("/drones/{drone_id}/skill/cancel")
+    async def cancel(drone_id: str, request: CommandId) -> dict[str, Any]:
+        drone = require_drone(drone_id)
+        cancelled = fleet.cancel(drone, request.cmd_id)
+        if not cancelled and drone.motion is not None:
+            raise HTTPException(409, "取消请求与当前运行指令不符")
+        return {"cancelled": cancelled, "drone_status": drone.resting_status}
+
+    @app.get("/drones/{drone_id}/skills/{cmd_id}")
+    async def query(drone_id: str, cmd_id: str) -> Command:
+        command = fleet.query(require_drone(drone_id), cmd_id)
+        if command is None:
+            raise HTTPException(404, f"未知指令 {cmd_id}")
+        return command
+
+    @app.post("/drones/{drone_id}/emergency_stop")
+    async def stop(drone_id: str, request: EmergencyRequest) -> dict[str, bool]:
+        fleet.emergency_stop(require_drone(drone_id), request.mode)
+        return {"accepted": True}
+
+    @app.websocket("/ws/telemetry")
+    async def telemetry(websocket: WebSocket) -> None:
+        await websocket.accept()
+        cursor = fleet.event_index
+        try:
+            while True:
+                # 每个连接保留自己的游标，终态广播不会被第一个订阅者消费掉。
+                frame = {
+                    "sim_time": fleet.sim_time,
+                    "time_scale": fleet.time_scale,
+                    "drones": fleet.states(),
+                    "skill_events": [event for index, event in fleet.events if index > cursor],
+                }
+                cursor = fleet.event_index
+                await websocket.send_json(frame)
+                await asyncio.sleep(TELEMETRY_PERIOD)
+        except (WebSocketDisconnect, OSError):
+            return
+
+    return app

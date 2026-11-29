@@ -1,0 +1,9 @@
+id: "inspect_point"
+name: "定点巡检"
+version: "1.2.0"
+category: "skill"
+entry_point: "plugin:InspectPoint"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+author: "UMP"
+description: "定点巡检"

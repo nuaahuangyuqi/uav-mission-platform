@@ -1,0 +1,9 @@
+id: "search_and_inspect"
+name: "搜索区与点巡检"
+version: "1.2.0"
+category: "task"
+entry_point: "plugin:SearchAndInspect"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]
+author: "UMP"
+description: "搜索区与点巡检"

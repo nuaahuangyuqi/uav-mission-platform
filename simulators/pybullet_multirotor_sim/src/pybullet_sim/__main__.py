@@ -1,0 +1,100 @@
+import argparse
+import json
+import signal
+from math import isfinite
+from pathlib import Path
+from threading import Event, Thread
+from time import perf_counter
+from types import FrameType
+
+import pybullet as p
+import uvicorn
+from gym_pybullet_drones.utils.enums import DroneModel
+
+from .camera import HEIGHT, WIDTH, Camera
+from .flight import DT, Fleet
+from .scene import Scene, load_scene
+from .service import Simulation, create_app
+
+
+def run(
+    scene: Scene, ids: list[str], *, host: str, port: int, gui: bool, gui_shadows: bool,
+    drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float,
+) -> None:
+    stopped = Event()
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        stopped.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, stop)
+
+    # Cocoa 窗口、物理与相机都由主线程拥有，HTTP 守护线程通过请求队列交接。
+    fleet = Fleet(scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows)
+    try:
+        camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui)
+        simulation = Simulation(fleet, camera, camera_hz=camera_hz)
+        app = create_app(simulation, scene.export_map())
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=2))
+        thread = Thread(target=server.run, daemon=True, name="pybullet-http")
+        thread.start()
+        try:
+            while thread.is_alive() and not stopped.is_set():
+                client = fleet.client
+                if client is not None and not p.isConnected(client):
+                    break
+                started = perf_counter()
+                simulation.step()
+                # 每次从本次开始时间配速，慢帧之后不追赶；协议时钟只数控制 tick。
+                stopped.wait(max(0.0, DT - (perf_counter() - started)))
+        finally:
+            server.should_exit = True
+            thread.join(timeout=3)
+        if not server.started:
+            raise RuntimeError("PyBullet HTTP 服务未能启动")
+    finally:
+        fleet.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="独立 PyBullet 多旋翼 RGB-D 仿真器")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=9200)
+    parser.add_argument("--gui", action="store_true")
+    parser.add_argument("--gui-shadows", action="store_true", help="在 GUI 中启用实时阴影")
+    parser.add_argument("--drones", default="uav_1,uav_2")
+    parser.add_argument("--drone-model", choices=("cf2x", "cf2p"), default="cf2x")
+    parser.add_argument("--scene", type=Path)
+    parser.add_argument("--camera-pitch-deg", type=float, default=45.0)
+    parser.add_argument("--camera-width", type=int, default=WIDTH)
+    parser.add_argument("--camera-height", type=int, default=HEIGHT)
+    parser.add_argument("--camera-hz", type=float, help="每架相机的采样频率，GUI 默认 2 Hz，无头默认 3 Hz")
+    parser.add_argument("--export-map", type=Path, help="导出 ENU 地图后退出")
+    args = parser.parse_args()
+    ids = [drone_id.strip() for drone_id in args.drones.split(",")]
+    if not all(ids) or len(ids) != len(set(ids)):
+        parser.error("--drones 须为逗号分隔的非空唯一标识")
+    if not 0 <= args.camera_pitch_deg <= 90:
+        parser.error("--camera-pitch-deg 须在 0 到 90 度之间")
+    if args.camera_width < 1 or args.camera_height < 1:
+        parser.error("相机宽高须为正整数")
+    camera_hz = args.camera_hz if args.camera_hz is not None else (2.0 if args.gui else 3.0)
+    if not isfinite(camera_hz) or camera_hz <= 0:
+        parser.error("--camera-hz 须为有限正数")
+    try:
+        scene = load_scene(args.scene)
+        if args.export_map is not None:
+            args.export_map.write_text(json.dumps(scene.export_map(), ensure_ascii=False, indent=2) + "\n",
+                                       encoding="utf-8")
+            return
+        run(
+            scene, ids, host=args.host, port=args.port, gui=args.gui, gui_shadows=args.gui_shadows,
+            drone_model=DroneModel(args.drone_model), pitch=args.camera_pitch_deg,
+            camera_width=args.camera_width, camera_height=args.camera_height, camera_hz=camera_hz,
+        )
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

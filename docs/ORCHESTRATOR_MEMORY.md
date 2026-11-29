@@ -7,43 +7,29 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M0_SETUP`（基础设施准备完毕，等待确认 Conda `ump` 环境安装完成）
-* **当前子状态**：`AWAITING_ENV_CONFIRMATION` → 下一步动作：验证环境并输出 **阶段 M1 Codex 执行指令**
-* **阶段审批进度**：
-  * `M1`（微内核契约、时钟与图调度引擎）：`PENDING`
-  * `M2`（独立仿真器 + 6 插件跨进程闭环）：`PENDING`
-  * `M3`（FastAPI 服务端 + React 动态控制台）：`PENDING`
-  * `M4`（通用多旋翼适配器 8 项合规测试套件）：`PENDING`
+* **当前所处阶段**：`M10_GYM_PYBULLET_DRONES_UPGRADE`（已签收；准备规划下一阶段仿真闭环增强）
+* **当前子状态**：`APPROVED`（2026-11-29：M9 与 M10 全部独立验收通过，待用户拍板下一阶段仿真闭环方向）
 
 ---
 
-## 2. 用户协作约定与本机环境基线
+## 2. 已验收里程碑折叠摘要（All Approved）
 
-* **协作与省额度模式**：分阶段推进。Codex 负责编码 + 自行完成本阶段**最小必要测试自验收**（提示词中明确禁止 Codex 过度测试和反复空跑）；Antigravity 只负责**轻量指挥 + 单回合极简抽检**（仅读 `HANDOFF.md` 并用单条命令跑核心 `pytest` 与红线 `grep`，绿灯即放行，不浪费额度通读全量源码）。用户负责手动配环境与运行 `codex`。
-* **本机软硬件环境**：
-  * 架构：macOS `arm64`（Apple Silicon）
-  * Conda：Miniforge `conda 26.3.2`，约定使用独立环境 `ump`（`/opt/homebrew/Caskroom/miniforge/base/envs/ump`，Python 3.11 + `pyproj` / `shapely` / `fastapi` / `uvicorn[standard]` / `pydantic>=2.6` / `httpx` / `websockets` / `pytest` / `pytest-asyncio` / `pytest-timeout` + 离线构建 `setuptools` / `wheel`）
-  * 前端环境：已检出 `node v26.3.0` / `npm 11.16.0`（供 M3 阶段使用）
-  * Git 状态：已向用户提供 `git init` 与 `ump` 环境创建指令，待执行确认。
-
----
-
-## 3. 已锁定的跨模块关键防坑决策（审查必查项）
-
-1. **Wire Protocol 路径统一**：强制按 `ENGINEERING_DESIGN.md` 7.2 节带 `{drone_id}` 的完整路径实现（`/drones/{drone_id}/skill/execute|cancel`、`GET /drones/{drone_id}/skills/{cmd_id}`、`POST /drones/{drone_id}/emergency_stop`、`WS /ws/telemetry`），消除 `MVP_GUIDE.md` 中 `/skills/{cmd_id}` 简写歧义。
-2. **异步动作与断线对账模型**：HTTP `execute` 幂等非阻塞启动，适配器 `execute_skill()` 内部通过 `WS /ws/telemetry` 监听进度与终态，断线重连或超时主动调 `GET /drones/{drone_id}/skills/{cmd_id}` 终态对账。
-3. **沙箱离线构建兼容**：所有 `pyproject.toml` 使用 `setuptools.build_meta`，安装使用 `pip install --no-build-isolation --no-deps -e <path>`。
-4. **机群管理接口挂载**：`GET /api/drones` 归入 `ump/api/plugins_api.py`（或 `main.py` 挂载），默认支持自动连接仿真器 `uav_1, uav_2`。
+* **M1～M5（微内核、独立仿真器、6 插件、合规套件与内核封版）**：`APPROVED`（35 用例绿灯，6 份插件手册已封版）。
+* **M6（外部地图、机群初位与对齐、任务规则和规划器绑定）**：`APPROVED`（`39 passed`；红线零命中）。
+* **M7（航迹风格新一代 Cesium 实时任务控制台全功能实装）**：`APPROVED`（`tsc --noEmit` 与 Vite 构建通过，红线零命中）。
+* **M8（PyBullet RGB-D 仿真、地图导出与视觉红球发现闭环）**：`APPROVED`（`42 passed`，红线零命中）。
+* **M9（严格前倾相机 FOV 避障搜索 + 真实覆盖 + 相机预览浮窗与一键导图）**：`APPROVED`（M9 专项与前端 `tsc --noEmit && vite build` 通过，6 条红线与 Pydantic v1 零命中）。
+* **M10（`gym-pybullet-drones` 四旋翼动力学 + GUI 流畅度优化 + FIX1 碰撞后着陆修复）**：`APPROVED`（2026-11-29 独立实测：定向碰撞降落连跑 2 次全过、`simulators/pybullet_multirotor_sim/tests` `3 passed` (1.76s)、`backend/tests` `45 passed` (160.15s)、前端 `npm run build` 通过 (1.21s)、全套红线与 Pydantic v1 零命中）。
 
 ---
 
-## 4. 已完成阶段归档摘要（Approved History）
+## 3. 用户偏好与下一阶段衔接备忘
 
-* **M0（规则与交接体系建立）**：已完成 `AGENTS.md`（Codex 全局宪章）、`GEMINI.md`（指挥官记忆与审查规则）、`docs/HANDOFF.md`（初始交接单）编写。
-
----
-
-## 5. 当前待办与下一步动作（Next Actions）
-
-1. 用户确认 `git init` 与 Conda `ump` 环境安装完毕（或让我直接运行命令自检 `ump` 环境与 `.git` 状态）。
-2. 检查通过后，立即输出 **M1 阶段 Codex 专用 Prompt**，并将本文件状态更新为 `M1_PROMPT_ISSUED`。
+* **项目定位与架构边界（2026-11-29 用户确认）**：
+  * **纯工程系统**：不需要实验回放、多算法对比等科研评测功能；
+  * **控制与安全边界**：无人机底层控制、到达航点、避障、多机防撞等全由**无人机端自主算法**实现，严禁耦合进平台微内核或平台侧规划/校验器；
+  * **推进节奏**：暂不接真机，优先把**仿真下的工程闭环**打磨扎实。
+* **仿真工程闭环高价值候选方向**（待用户拍板 M11）：
+  1. **原生动作/载荷技能扩展闭环**：完善自定义原生技能的参数坐标变换与动作原语（如 `DROP_PAYLOAD` 投送物资、`CAPTURE_PHOTO` 等）端到端闭环，以及仿真端对应执行能力；
+  2. **运行期动态作业闭环**：补齐 `NEW_TASK_ITEM` 紧急插单与 `loop` 持续巡逻（内核已支持，示例规划器未接）；
+  3. **服务持久化与长航时稳定性**：SQLite 持久化地图/机群/任务状态（重启不失忆）+ WS 覆盖网格增量差分推送 + 跨进程外部算法服务接入。

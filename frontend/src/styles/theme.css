@@ -1,0 +1,152 @@
+/* ============================================================
+ * 智能任务规划 · 主题变量表
+ * 两套配色：dark（深色）/ light（浅色），参考 CTP2 明暗风格
+ * 切换方式：在 <html> 上设置 data-theme="dark" | "light"
+ * 所有组件仅引用 var(--xxx)，不直接写死颜色，便于统一换肤
+ * ============================================================ */
+
+:root {
+  /* 通用强调色（两套共用的品牌蓝，深色下再叠加青色高亮） */
+  --brand: #409eff;
+  --brand-strong: #2d8cf0;
+  --transition-theme: background-color 0.25s ease, color 0.25s ease,
+    border-color 0.25s ease;
+}
+
+/* ---------- 深色（默认，对齐截图深色态） ---------- */
+:root[data-theme='dark'] {
+  --app-bg: #0b1220;
+  --header-bg-from: #0e1a2e;
+  --header-bg-to: #0a1422;
+  --header-border: rgba(120, 180, 255, 0.12);
+  --header-text: #aebfce;
+  --title-text: #ffffff;
+  --title-glow: rgba(0, 229, 255, 0.35);
+  --main-bg: #0b1220;
+  --border: rgba(255, 255, 255, 0.08);
+  --brand: #00e5ff; /* 深色下用青色强调，贴近军政暗色风格 */
+  --brand-strong: #00c2d8;
+  --overlay-bg: rgba(8, 14, 24, 0.92);
+  --overlay-text: #c2cfdd;
+  --overlay-error: #ff6b6b;
+  /* 模块浮层面板背景（半透明，叠在地球上） */
+  --panel-bg: rgba(14, 26, 46, 0.82);
+  /* 只读字段底色（中性，浅提亮，dark/light 均可见） */
+  --field-bg: rgba(255, 255, 255, 0.05);
+  /* 面板边框：用品牌色低透明，比纯白更精致、融入暗色军政风 */
+  --panel-border: rgba(0, 229, 255, 0.22);
+  /* 信息块/斑马纹强调底色（品牌色极低透明） */
+  --accent-soft: rgba(0, 229, 255, 0.08);
+  /* tab 激活态发光色（随主题，避免浅色下过亮） */
+  --tab-glow: rgba(0, 229, 255, 0.18);
+  /* 左侧菜单：激活项圆角卡片背景、hover 背景（随主题） */
+  --menu-active-bg: rgba(0, 229, 255, 0.14);
+  --menu-hover-bg: rgba(255, 255, 255, 0.06);
+  /* 模块状态点颜色 */
+  --status-ready: #2ecc71;
+  --status-todo: rgba(255, 255, 255, 0.28);
+  /* 面板投影、品牌色背景上的文字色（随主题） */
+  --panel-shadow: rgba(0, 0, 0, 0.5);
+  --on-brand-text: #04121a;
+  /* 细滚动条（叠在面板上，随主题） */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb-hover: rgba(0, 229, 255, 0.5);
+  /* 地球容器在深色下保持原生（Cesium 自带暗色瓦片） */
+  --earth-filter: none;
+  /* 五大模块强调色：去高饱和，降刺眼，柔化到天蓝/淡紫/粉/浅青/淡靛系 */
+  --module-1: #38bdf8; /* 力量编组 */
+  --module-2: #a78bfa; /* 目标分配 */
+  --module-3: #f472b6; /* 区域规划 */
+  --module-4: #67e8f9; /* 航路规划 */
+  --module-5: #a5b4fc; /* 时序规划 */
+  /* ===== 地图公共控件（引擎动态生成的按钮/面板，叠在地球/影像上）===== */
+  --map-ctrl-bg: rgba(14, 26, 46, 0.82); /* 按钮底 */
+  --map-ctrl-bg-hover: rgba(26, 48, 78, 0.94); /* 按钮 hover 底 */
+  --map-ctrl-border: rgba(0, 229, 255, 0.22); /* 按钮描边 */
+  --map-ctrl-border-hover: rgba(0, 229, 255, 0.5); /* 按钮 hover 描边 */
+  --map-ctrl-icon: #c2cfdd; /* 图标 / 缩放文字色 */
+  --map-ctrl-active-bg: rgba(0, 229, 255, 0.18); /* 激活态底 */
+  --map-ctrl-active-border: #00e5ff; /* 激活态描边 */
+  --map-ctrl-shadow: 0 2px 6px rgba(0, 0, 0, 0.45); /* 按钮投影 */
+  --map-ctrl-panel-shadow: 0 6px 20px rgba(0, 0, 0, 0.55); /* 弹层面板投影 */
+  --map-ctrl-panel-bg: rgba(12, 22, 38, 0.94); /* 弹层面板底 */
+  --map-ctrl-panel-border: rgba(0, 229, 255, 0.2); /* 弹层面板描边 */
+  --map-ctrl-panel-text: #c2cfdd; /* 弹层面板正文 */
+  --map-ctrl-muted: rgba(194, 207, 221, 0.55); /* 次要文字（未选中 tab / 名称） */
+  --map-ctrl-thumb-bg: rgba(255, 255, 255, 0.06); /* 缩略图占位底 */
+  --map-ctrl-compass-face: rgba(14, 26, 46, 0.85); /* 指南针表盘底 */
+  --map-ctrl-compass-ring: rgba(0, 229, 255, 0.25); /* 指南针外环 */
+  --map-ctrl-compass-tick-major: rgba(194, 207, 221, 0.7); /* 主刻度 */
+  --map-ctrl-compass-tick-minor: rgba(194, 207, 221, 0.3); /* 次刻度 */
+  --map-ctrl-compass-label: rgba(194, 207, 221, 0.8); /* E/S/W 字色 */
+  --map-ctrl-compass-needle-s: rgba(194, 207, 221, 0.65); /* 指针南端 */
+}
+
+/* ---------- 浅色（对齐截图浅色态：白/浅蓝顶栏） ---------- */
+:root[data-theme='light'] {
+  --app-bg: #eef2f7;
+  --header-bg-from: #ffffff;
+  --header-bg-to: #eaf2fc;
+  --header-border: rgba(31, 45, 61, 0.08);
+  --header-text: #41566b;
+  --title-text: #1f2d3d;
+  --title-glow: rgba(64, 158, 255, 0.25);
+  --main-bg: #eef2f7;
+  --border: rgba(0, 0, 0, 0.08);
+  --brand: #409eff;
+  --brand-strong: #2d8cf0;
+  --overlay-bg: rgba(255, 255, 255, 0.95);
+  --overlay-text: #4a5563;
+  --overlay-error: #f56c6c;
+  /* 模块浮层面板背景（半透明，叠在地球上） */
+  --panel-bg: rgba(255, 255, 255, 0.82);
+  /* 只读字段底色（中性，浅压暗，dark/light 均可见） */
+  --field-bg: rgba(31, 45, 61, 0.05);
+  /* 面板边框：用品牌色低透明 */
+  --panel-border: rgba(64, 158, 255, 0.22);
+  /* 信息块/斑马纹强调底色（品牌色极低透明） */
+  --accent-soft: rgba(64, 158, 255, 0.08);
+  /* tab 激活态发光色（随主题，避免浅色下过亮） */
+  --tab-glow: rgba(64, 158, 255, 0.16);
+  /* 左侧菜单：激活项圆角卡片背景、hover 背景（随主题） */
+  --menu-active-bg: rgba(64, 158, 255, 0.14);
+  --menu-hover-bg: rgba(31, 45, 61, 0.06);
+  /* 模块状态点颜色 */
+  --status-ready: #67c23a;
+  --status-todo: rgba(0, 0, 0, 0.22);
+  /* 面板投影、品牌色背景上的文字色（随主题） */
+  --panel-shadow: rgba(31, 45, 61, 0.18);
+  --on-brand-text: #04121a;
+  /* 细滚动条（叠在面板上，随主题） */
+  --scrollbar-thumb: rgba(31, 45, 61, 0.18);
+  --scrollbar-thumb-hover: rgba(64, 158, 255, 0.5);
+  /* 浅色 UI 下，给地球轻微提亮以协调整体亮度 */
+  --earth-filter: brightness(1.08) contrast(1.02) saturate(0.95);
+  /* 五大模块强调色（浅色下同样降饱和，与深色保持一致） */
+  --module-1: #38bdf8; /* 力量编组 */
+  --module-2: #a78bfa; /* 目标分配 */
+  --module-3: #f472b6; /* 区域规划 */
+  --module-4: #67e8f9; /* 航路规划 */
+  --module-5: #a5b4fc; /* 时序规划 */
+  /* ===== 地图公共控件（浅色：白底蓝边，压地球亮度）===== */
+  --map-ctrl-bg: rgba(255, 255, 255, 0.88);
+  --map-ctrl-bg-hover: #ffffff;
+  --map-ctrl-border: rgba(64, 158, 255, 0.28);
+  --map-ctrl-border-hover: rgba(64, 158, 255, 0.6);
+  --map-ctrl-icon: #41566b;
+  --map-ctrl-active-bg: rgba(64, 158, 255, 0.16);
+  --map-ctrl-active-border: #409eff;
+  --map-ctrl-shadow: 0 2px 6px rgba(31, 45, 61, 0.18);
+  --map-ctrl-panel-shadow: 0 6px 20px rgba(31, 45, 61, 0.18);
+  --map-ctrl-panel-bg: rgba(255, 255, 255, 0.97);
+  --map-ctrl-panel-border: rgba(64, 158, 255, 0.22);
+  --map-ctrl-panel-text: #41566b;
+  --map-ctrl-muted: rgba(65, 86, 107, 0.6);
+  --map-ctrl-thumb-bg: rgba(31, 45, 61, 0.07);
+  --map-ctrl-compass-face: rgba(255, 255, 255, 0.92);
+  --map-ctrl-compass-ring: rgba(31, 45, 61, 0.16);
+  --map-ctrl-compass-tick-major: rgba(31, 45, 61, 0.6);
+  --map-ctrl-compass-tick-minor: rgba(31, 45, 61, 0.25);
+  --map-ctrl-compass-label: rgba(31, 45, 61, 0.78);
+  --map-ctrl-compass-needle-s: rgba(31, 45, 61, 0.55);
+}
