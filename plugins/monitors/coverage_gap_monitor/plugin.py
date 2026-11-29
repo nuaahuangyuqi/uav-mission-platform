@@ -30,17 +30,21 @@ class CoverageGapMonitor(MonitorPlugin):
             return None, []
         areas = kb.blackboard.get("task_area_polygons", {})
         ratios = kb.blackboard.get("visual_coverage_ratio", {})
+        expected_by_area = kb.blackboard.get("task_area_expected_parts", {})
+        camera_drones = [drone for drone in kb.drones.values() if "rgbd_camera" in drone.payloads]
+        search_drones = sum("cargo_dropper" not in drone.payloads for drone in camera_drones)
+        default_parts = search_drones or len(camera_drones) or 1
         patch: dict[str, Any] = {}
         events: list[SystemEvent] = []
         for area_id in areas:
-            completed_count = sum(
-                1 for item_id in kb.completed_items
-                if item_id == area_id
-                or item_id.startswith(f"{area_id}__part_")
-                or item_id.startswith(f"relook:{area_id}:")
-            )
-            if completed_count <= 0:
+            part_done = sum(item_id.startswith(f"{area_id}__part_") for item_id in kb.completed_items)
+            whole_done = area_id in kb.completed_items
+            # 先等原区或全部分区扫完，其他无人机正在扫描的区域不能算作盲区。
+            if not whole_done and part_done < expected_by_area.get(area_id, default_parts):
                 continue
+            completed_count = whole_done + part_done + sum(
+                item_id.startswith(f"relook:{area_id}:") for item_id in kb.completed_items
+            )
             marker = f"coverage_gap_monitor.state.{area_id}"
             state = kb.blackboard.get(marker) or {"rounds": 0, "completed_count": 0}
             rounds = int(state.get("rounds", 0))

@@ -19,13 +19,14 @@ import { geometryFields } from './components/SchemaForm';
 import type { PickMapPoint } from './components/SchemaForm';
 import MapSurface, { engines, makeRegistry } from './map/MapSurface';
 import type { Basemap, CameraInfo, CursorInfo, DrawTool, EntitySelection, Layers, MapSceneSnapshot, ViewMode } from './map/types';
-import type { Config, ConnectRequest, Drone, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, PlanNode, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
+import type { ClockMode, Config, ConnectRequest, Drone, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, Obstacle, PlanNode, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
 import { clockLabel, online, statusLabel } from './utils/labels';
 import { drawingMetrics } from './utils/geo';
 import { useAirspaceDraft } from './state/useAirspaceDraft';
 import { rememberMission, savedMission, usePresets } from './state/usePresets';
 import type { TaskSetup } from './state/usePresets';
 import { locateIssue } from './state/validationLocation';
+import { parseReplayArchive, serializeReplayArchive } from './state/replayArchive';
 
 const defaults: Frame = { mode: 'indoor', geo_origin: null, geofence_polygon: [], no_fly_zones: [], min_alt: .5, max_alt: 50 };
 const initialGroups: PluginGroups = { task: [], planner: [], skill: [], monitor: [], drone: [] };
@@ -37,9 +38,12 @@ const initialPanels: Record<'left' | 'right' | 'bottom' | 'camera', PanelState> 
   camera: { open: false, folded: false, z: 23 },
 };
 type Panel = keyof typeof initialPanels;
-type RunContext = { id: string; frame: Frame; mapId?: string; items: SpatialTaskItem[]; drones: string[] };
+type RunContext = { id: string; frame: Frame; mapId?: string; mapName?: string; items: SpatialTaskItem[]; drones: string[] };
+type ReplayContext = { fileName: string; mapName?: string; frame: Frame; obstacles: Obstacle[]; items: SpatialTaskItem[]; clockMode?: ClockMode };
 const runContextKey = 'ump-run-context';
 const EMPTY_SELECTION: EntitySelection = { kind: 'none', id: null };
+const emptyObstacles: Obstacle[] = [];
+const emptyDraft: PointENU[] = [];
 const boundedAlt = (frame: Frame) => Math.min(frame.max_alt, Math.max(frame.min_alt, 3));
 const needsFastTelemetry = (drone: Drone) => online(drone) && (
   ['EXECUTING', 'RTL', 'HOVERING'].includes(drone.status) || drone.pose.z > .05 || !!drone.active_cmd_id
@@ -77,7 +81,10 @@ export default function App() {
   const [telemetryFrame, setTelemetryFrame] = useState<Frame>(defaults);
   const [runFrame, setRunFrame] = useState<Frame | null>(null);
   const [runMapId, setRunMapId] = useState<string>();
+  const [runMapName, setRunMapName] = useState<string>();
   const [runItems, setRunItems] = useState<SpatialTaskItem[]>([]);
+  const [runObstacles, setRunObstacles] = useState(emptyObstacles);
+  const [replayContext, setReplayContext] = useState<ReplayContext | null>(null);
   const [restDrones, setDrones] = useState<Drone[]>([]);
   const [selectedDrones, setSelectedDrones] = useState<string[]>(saved.drone_ids ?? []);
   const chosenOnce = useRef(!!saved.drone_ids?.length);
@@ -127,17 +134,27 @@ export default function App() {
   const pendingRefresh = useRef<{ generation: number; result: Promise<Drone[]> }>();
   const fitNext = useRef(false);
   const run = useRun();
+  const { replayMode } = run;
+  const drawerOpen = drawer && !replayMode;
   const baseFrame = activeMap?.frame ?? inline;
   const frame = airspace.draft?.frame ?? baseFrame;
-  const displayFrame = run.running && runFrame ? runFrame : frame;
-  const drones = useMemo(() => run.running && run.world ? Object.values(run.world.drones) : restDrones,
-    [run.running, run.world, restDrones]);
-  const choices = useMemo(() => taskChoices(drones), [drones]);
-  const runDroneIds = new Set(run.log.droneIds ?? Object.values(run.plan?.nodes ?? {}).map(node => node.drone_id));
+  const reviewing = run.playbackIndex !== null;
+  const showRun = run.running || reviewing;
+  const displayFrame = replayContext?.frame ?? (showRun && runFrame ? runFrame : frame);
+  const displayTool = replayMode ? 'select' : tool;
+  const displayDraft = replayMode ? emptyDraft : draft;
+  // 任务控制、连接和相机始终取实时机群，历史帧只驱动地图和监控展示。
+  const liveDrones = useMemo(() => run.running && run.liveWorld ? Object.values(run.liveWorld.drones) : restDrones,
+    [run.running, run.liveWorld, restDrones]);
+  const historicalWorld = reviewing ? run.world : null;
+  const historicalDrones = useMemo(() => historicalWorld && Object.values(historicalWorld.drones), [historicalWorld]);
+  const drones = historicalDrones ?? liveDrones;
+  const choices = useMemo(() => taskChoices(liveDrones), [liveDrones]);
+  const runDroneIds = new Set(run.log.droneIds ?? Object.values(run.livePlan?.nodes ?? {}).map(node => node.drone_id));
   const canRecover = (drone: Drone) => runDroneIds.has(drone.drone_id) && drone.status === 'HOVERING' && !drone.active_cmd_id;
-  const canReturn = run.running || (run.log.state === 'ABORTED' && !busy && restDrones.some(canRecover));
+  const canReturn = !replayMode && (run.running || (run.log.state === 'ABORTED' && !busy && restDrones.some(canRecover)));
   const targets = useMemo(() => Object.values(run.world?.targets ?? {}), [run.world]);
-  const obstacles = activeMap?.obstacles ?? [];
+  const obstacles = replayContext?.obstacles ?? (reviewing ? runObstacles : activeMap?.obstacles ?? emptyObstacles);
   const task = plugins.task.find(plugin => plugin.id === taskId);
   const taskCompatible = !!task && (!task.supported_modes.length || task.supported_modes.includes(frame.mode));
   const filterMatches = filtered?.taskId === task?.id && filtered?.mode === frame.mode;
@@ -167,28 +184,35 @@ export default function App() {
   const currentValidationKey = useRef(validationKey);
   currentValidationKey.current = validationKey;
   const validation = checked?.key === validationKey ? checked.result : null;
-  const sceneItems = useMemo(() => run.running ? runItems : [...items, ...mappedItems,
+  const setupItems = useMemo(() => [...items, ...mappedItems,
     ...(diagnosticItem && !items.some(item => item.item_id === diagnosticItem.item_id) &&
       !mappedItems.some(item => item.item_id === diagnosticItem.item_id) ? [diagnosticItem] : [])],
-    [run.running, runItems, items, mappedItems, diagnosticItem]);
+    [items, mappedItems, diagnosticItem]);
+  const sceneItems = replayContext?.items ?? (showRun ? runItems : setupItems);
+  const showRunLayers = showRun || runMapId === activeMap?.map_id;
   const selectedRoute = useMemo(() => {
-    if (!selectedNodeId || !run.plan || (!run.running && runMapId !== activeMap?.map_id)) return undefined;
+    if (!selectedNodeId || !run.plan || !showRunLayers) return undefined;
     const node = run.plan.nodes[selectedNodeId];
     if (!node?.drone_id) return undefined;
     const params = node.skill_params;
-    const points = run.nodeRoutes[node.node_id] ?? (isPoint(params?.point) ? [params.point] : isPoint(params) ? [params] : []);
+    const routes = run.nodeRoutes;
+    const points = Object.hasOwn(routes, node.node_id) ? routes[node.node_id] :
+      isPoint(params?.point) ? [params.point] : isPoint(params) ? [params] : [];
     if (!points.length) return undefined;
-    const previous = node.depends_on.find(id => run.plan?.nodes[id]?.drone_id === node.drone_id && run.nodeRoutes[id]?.length);
-    const entry = previous ? run.nodeRoutes[previous].at(-1) : undefined;
+    const previous = node.depends_on.find(id => run.plan?.nodes[id]?.drone_id === node.drone_id &&
+      Object.hasOwn(routes, id) && routes[id].length);
+    const entry = previous !== undefined ? routes[previous].at(-1) : undefined;
     return entry ? [entry, ...points] : points;
-  }, [selectedNodeId, run.plan, run.nodeRoutes, run.running, runMapId, activeMap?.map_id]);
+  }, [selectedNodeId, run.plan, run.nodeRoutes, showRunLayers]);
+  const contextPoint = reviewing ? null : menu?.point ?? null;
   const scene = useMemo<MapSceneSnapshot>(() => ({
-    frame: displayFrame, obstacles: activeMap?.obstacles ?? [], items: sceneItems, drones, targets, plan: run.plan,
-    tracks: run.tracks, dynamicNfz: run.world?.dynamic_nfz ?? [], layers, theme, selection, tool, followDroneId, selectedRoute,
-    coverage: run.running || runMapId === activeMap?.map_id ? run.world?.blackboard : undefined,
-    draft: tool !== 'select' && draft.length && cursor ? [...draft, { ...cursor.enu, z: 0 }] : draft,
-    contextPoint: menu?.point ?? null,
-  }), [displayFrame, activeMap, sceneItems, drones, targets, run.plan, run.tracks, run.world, run.running, runMapId, layers, theme, selection, tool, followDroneId, selectedRoute, draft, cursor && tool !== 'select' ? cursor : null, menu]);
+    frame: displayFrame, obstacles, items: sceneItems, drones, targets, plan: run.plan,
+    tracks: run.tracks, dynamicNfz: run.world?.dynamic_nfz ?? [], layers, theme, selection, tool: displayTool, followDroneId, selectedRoute,
+    coverage: showRunLayers ? run.world?.blackboard : undefined, instantPose: reviewing,
+    draft: displayTool !== 'select' && displayDraft.length && cursor ? [...displayDraft, { ...cursor.enu, z: 0 }] : displayDraft,
+    contextPoint,
+  }), [displayFrame, obstacles, sceneItems, drones, targets, run.plan, run.tracks, run.world, showRunLayers, reviewing,
+    layers, theme, selection, displayTool, followDroneId, selectedRoute, displayDraft, displayTool !== 'select' ? cursor : null, contextPoint]);
 
   function notify(text: string, warn = false) { setToast({ text, warn }); }
   function failed(reason: unknown) {
@@ -262,13 +286,15 @@ export default function App() {
       setRunFrame(mission?.frame ?? context?.frame ?? active?.frame ?? defaults);
       setRunItems(mission?.items ?? context?.items ?? []);
       setRunMapId(context?.mapId ?? active?.map_id);
+      setRunMapName(context?.mapName ?? active?.name);
+      setRunObstacles(active?.obstacles ?? emptyObstacles);
       if (ids.length) { chosenOnce.current = true; setSelectedDrones(ids); }
       run.begin(id, ids.length ? ids : undefined, status);
     }).catch(failed).finally(() => setRestoring(false));
   }, []);
   const fastTelemetry = restDrones.some(needsFastTelemetry);
   useEffect(() => {
-    if (run.running) { refreshSequence.current++; return; }
+    if (run.running || replayMode) { refreshSequence.current++; return; }
     if (runFrame && run.id) setTelemetryFrame(runFrame);
     const interval = fastTelemetry ? 240 : 2000;
     let disposed = false;
@@ -280,7 +306,7 @@ export default function App() {
     }
     void poll();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [run.running, fastTelemetry]);
+  }, [run.running, replayMode, fastTelemetry]);
   useEffect(() => {
     // 仅给空选择设默认值，已选择或从预设载入的任务由操作员控制。
     if (taskId) return;
@@ -316,34 +342,34 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (fitNext.current) { fitNext.current = false; registry.active?.fitScene(); }
-  }, [frame, registry]);
+  }, [frame, replayContext, registry]);
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(undefined), 3800);
     return () => clearTimeout(timer);
   }, [toast]);
-  useEffect(() => { if (!run.running) setMenu(undefined); }, [run.running]);
+  useEffect(() => { if (!run.running || reviewing) setMenu(undefined); }, [run.running, reviewing]);
   function persistentAlert(id: string, text: string) {
     if (knownAlerts.current.has(id)) return;
     knownAlerts.current.add(id);
     setAlerts(previous => [...previous, { id, text }]);
   }
-  const lastEvent = run.events.at(-1);
   useEffect(() => {
-    for (const event of run.events) if (event.severity === 'CRITICAL') {
+    for (const event of run.liveEvents) if (event.severity === 'CRITICAL') {
       const id = event.event_type === 'EMERGENCY_STOP' ? 'stop:' + run.id : event.event_id;
       const reason = typeof event.payload.reason === 'string' ? ' · ' + event.payload.reason : '';
       persistentAlert(id, statusLabel(event.event_type) + ' · ' + event.source + reason);
     }
+    const lastEvent = run.liveEvents.at(-1);
     if (lastEvent && lastEvent.severity !== 'CRITICAL') {
       notify(statusLabel(lastEvent.event_type) + ' · ' + lastEvent.source, lastEvent.severity === 'WARN');
     }
-  }, [run.events]);
+  }, [run.liveEvents]);
   useEffect(() => {
-    if (!run.log.failure_reason) return;
+    if (replayMode || !run.log.failure_reason) return;
     const id = run.log.failure_reason === '操作员急停' ? 'stop:' + run.id : 'failure:' + run.id + ':' + run.log.failure_reason;
     persistentAlert(id, run.log.failure_reason);
-  }, [run.id, run.log.failure_reason]);
+  }, [replayMode, run.id, run.log.failure_reason]);
   useEffect(() => { setDiagnosticItem(undefined); }, [validationKey]);
   useEffect(() => { setSelectedNodeId(null); }, [run.id]);
 
@@ -364,6 +390,7 @@ export default function App() {
   }
 
   function drawInto(next: DrawTool, field?: string) {
+    if (replayMode) return;
     if ((run.running || busy || restoring) && next !== 'select') return;
     if (next === 'select') { exitDrawing(); return; }
     setTool(next); setDraft([]); setMenu(undefined); setSchemaName(field); setMonitorPick(undefined);
@@ -375,7 +402,7 @@ export default function App() {
   }
   // RJSF 可能复用未变化的字段组件，从 ref 读取当前配置再开始选点。
   monitorPicker.current = (label, apply) => {
-    if (run.running || busy || restoring) return;
+    if (replayMode || run.running || busy || restoring) return;
     drawInto('point');
     setMonitorPick({ label, apply, monitors, frame });
   };
@@ -384,7 +411,7 @@ export default function App() {
     if (monitorPick && (monitorPick.monitors !== monitors || monitorPick.frame !== frame || !drawer || run.running)) exitDrawing();
   }, [monitorPick, monitors, frame, drawer, run.running]);
   function completeDrawing(points: PointENU[]) {
-    if (tool === 'select' || run.running || busy) return;
+    if (replayMode || tool === 'select' || run.running || busy) return;
     if (monitorPick) {
       if (!points.length) return;
       if (monitorPick.monitors === monitors && monitorPick.frame === frame) monitorPick.apply(points[0]);
@@ -412,6 +439,7 @@ export default function App() {
     exitDrawing();
   }
   function mapClick(point: PointENU) {
+    if (replayMode) return;
     setMenu(undefined);
     if (tool === 'point') completeDrawing([point]);
     else if (tool !== 'select') setDraft(previous => {
@@ -422,7 +450,7 @@ export default function App() {
   const undoPoint = () => setDraft(previous => previous.slice(0, -1));
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || dialog) return;
+      if (replayMode || event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || dialog) return;
       if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
       if (event.key === 'Escape') {
         setMenu(undefined);
@@ -437,7 +465,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', shortcut);
   });
   function editAirspace(change: (frame: Frame) => Frame) {
-    if (busy || run.running) return;
+    if (replayMode || busy || run.running) return;
     if (activeMap) airspace.edit(change);
     else {
       const next = change(inline);
@@ -472,12 +500,13 @@ export default function App() {
     });
   }
   async function mapAction(work: () => Promise<unknown>) {
+    if (replayMode) return;
     setBusy(true); setError('');
     try { await work(); } catch (reason) { failed(reason); } finally { setBusy(false); }
   }
   function saveEditedMap() {
     const pending = airspace.draft;
-    if (!activeMap || !pending || run.running || busy) return;
+    if (replayMode || !activeMap || !pending || run.running || busy) return;
     const name = pending.name.trim();
     if (!name) { notify('请填写空域修订名称。', true); return; }
     if (pending.frame.min_alt > pending.frame.max_alt) {
@@ -492,6 +521,7 @@ export default function App() {
     });
   }
   function open(which: 'site' | 'connections') {
+    if (replayMode) return;
     setError(''); setDialog(which); setMenu(undefined); setSiteFocus(undefined);
   }
   function navigate(next: DrawerLocation) {
@@ -500,7 +530,7 @@ export default function App() {
   function focusIssue(issue: Issue) {
     const result = validation ?? run.log.validation;
     const compiled = result?.mission?.items ?? [];
-    const { destination, item, droneId } = locateIssue(issue, [...items, ...compiled, ...mappedItems], drones, selectedDrones, monitors);
+    const { destination, item, droneId } = locateIssue(issue, [...items, ...compiled, ...mappedItems], liveDrones, selectedDrones, monitors);
     if (destination.section === 'site') { open('site'); setSiteFocus(destination.field); }
     else navigate(destination);
     setSelectedNodeId(null);
@@ -511,7 +541,7 @@ export default function App() {
       else if (item.geometry.length > 1) { setFollowDroneId(null); registry.active?.fitScene(item.geometry); }
     } else if (droneId) {
       setSelection({ kind: 'drone', id: droneId });
-      const drone = drones.find(entry => entry.drone_id === droneId);
+      const drone = liveDrones.find(entry => entry.drone_id === droneId);
       if (drone) focusMap(drone.pose);
     }
   }
@@ -544,6 +574,7 @@ export default function App() {
     });
   }
   function recoverDrone(id: string, action: RecoveryAction) {
+    if (reviewing || replayMode) return;
     void mapAction(async () => {
       await api.recoverDrone(id, action);
       await refresh();
@@ -555,7 +586,7 @@ export default function App() {
     return { ...(!activeMap && { frame: inline }), ...setup };
   }
   async function precheck() {
-    if (busy || restoring || run.running || filtering) return;
+    if (replayMode || busy || restoring || run.running || filtering) return;
     const key = validationKey;
     const issues: Issue[] = [];
     if (airspace.draft) issues.push({ code: 'AIRSPACE_DRAFT', location: 'frame', message: '请先保存或放弃空域草稿。' });
@@ -587,21 +618,24 @@ export default function App() {
     }
   }
   function requestLaunch() {
-    if (busy || restoring || run.running || filtering) return;
+    if (replayMode || busy || restoring || run.running || filtering) return;
     if (validation?.ok && !launchBlocked) setDialog('launch');
     else void precheck();
   }
   async function launch() {
-    if (busy || run.running || launchBlocked || !validation?.ok) return;
+    if (replayMode || busy || run.running || launchBlocked || !validation?.ok) return;
     const body = missionBody(), check = validation;
     setBusy(true); setError('');
     try {
       const response = await api.start(body);
       const context: RunContext = { id: response.run_id, frame: check.mission?.frame ?? body.frame ?? baseFrame,
-        mapId: activeMap?.map_id, items: check.mission?.items ?? sceneItems, drones: check.mission?.assigned_drone_ids ?? body.drone_ids };
+        mapId: activeMap?.map_id, mapName: activeMap?.name,
+        items: check.mission?.items ?? setupItems, drones: check.mission?.assigned_drone_ids ?? body.drone_ids };
       setRunFrame(context.frame);
       setRunMapId(context.mapId);
+      setRunMapName(context.mapName);
       setRunItems(context.items);
+      setRunObstacles(activeMap?.obstacles ?? emptyObstacles);
       setDialog(null); setDrawer(false); exitDrawing(); setChecked(undefined);
       setMonitorTab('fleet'); showPanel('right');
       run.begin(response.run_id, context.drones);
@@ -623,7 +657,7 @@ export default function App() {
     setSelection(node.drone_id ? { kind: 'drone', id: node.drone_id } : EMPTY_SELECTION);
   }
   async function stop(mode: 'HOVER' | 'RTL') {
-    if (!run.id) return;
+    if (replayMode || !run.id) return;
     if (run.running) {
       try {
         await api.stop(run.id, mode);
@@ -652,7 +686,7 @@ export default function App() {
     });
   }
   async function inject(kind: 'TARGET_DETECTED' | 'NEW_TASK_ITEM', payload: Config) {
-    if (!run.id || !run.running) throw new ApiError('任务当前无法接收事件。');
+    if (replayMode || !run.id || !run.running || reviewing) throw new ApiError('任务当前无法接收事件。');
     const response = await api.inject(run.id, kind, payload);
     setMenu(current => current === menu ? undefined : current);
     notify(response.published ? '事件已提交给任务调度器' : '同类事件已提交，请稍候');
@@ -667,25 +701,78 @@ export default function App() {
     if (nextId !== id && selection.kind === 'item' && selection.id === id) setSelection({ kind: 'item', id: nextId });
   }
 
+  function saveReplay() {
+    try {
+      const snapshot = run.snapshotForArchive();
+      if (!snapshot) throw new Error('当前没有可保存的回看帧。');
+      const archive = serializeReplayArchive({ ...snapshot, savedAt: new Date().toISOString(),
+        frame: replayContext?.frame ?? runFrame ?? baseFrame, obstacles: replayContext?.obstacles ?? runObstacles,
+        items: replayContext?.items ?? runItems, mapName: replayContext ? replayContext.mapName : runMapName,
+        clockMode: replayContext ? replayContext.clockMode : health?.clock_mode });
+      const date = archive.saved_at.slice(0, 19).replace(/[-:]/g, '').replace('T', '_');
+      const id = archive.run_id.replace(/[\\/:*?"<>|]/g, '-');
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(archive)], { type: 'application/json' }));
+      try {
+        link.href = url;
+        link.download = 'ump-replay-' + id + '-' + date + '.json';
+        link.click();
+      } finally { window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
+      notify('已保存回看文件（' + archive.frames.length + ' 帧）');
+    } catch (reason) { notify('保存回看失败：' + errorText(reason), true); }
+  }
+
+  async function loadReplayFile(file: File) {
+    if (run.running || busy || restoring) return;
+    setBusy(true);
+    try {
+      const contents = await file.text().catch(() => { throw new Error('无法读取所选文件。'); });
+      let raw: unknown;
+      try { raw = JSON.parse(contents); } catch { throw new Error('文件内容不是有效的 JSON。'); }
+      const { timeline, events, runId, log, ...context } = parseReplayArchive(raw);
+      // 回放只切换展示数据，保留活动地图、任务表单和正在标绘的草稿。
+      fitNext.current = true;
+      setReplayContext({ ...context, fileName: file.name });
+      setSelection(EMPTY_SELECTION); setSelectedNodeId(null); setFollowDroneId(null); setCursor(undefined); setMenu(undefined);
+      setDialog(null);
+      run.loadReplay(timeline, events, runId, log);
+      showPanel('bottom');
+      notify('已载入回放：' + file.name + '（' + timeline.frames.length + ' 帧）');
+    } catch (reason) { notify('加载回放失败：' + errorText(reason), true); }
+    finally { setBusy(false); }
+  }
+
+  function exitReplay() {
+    fitNext.current = true;
+    setReplayContext(null);
+    setSelection(EMPTY_SELECTION); setSelectedNodeId(null); setFollowDroneId(null); setCursor(undefined);
+    run.exitReplay();
+  }
+
   const chosen = entityDetail(selection, drones, targets, sceneItems, obstacles);
   const metrics = drawingMetrics(draft);
   const toggleFocus = () => setFocused(value => !value);
-  return <main className={'console' + (drawer ? ' with-drawer' : '')} style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
+  return <main className={'console' + (drawerOpen ? ' with-drawer' : '')} style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
     <header className="command-bar" ref={header}>
       <div className="brand"><span className="brand-icon"><Icon name="drone" size={26} /></span>
         <div><strong>UMP · 航迹控制台</strong><small>多无人机任务控制台</small></div></div>
       <div className="command-group command-setup">
-        <button aria-expanded={drawer} aria-controls="mission-drawer" onClick={() => { setDrawer(value => !value); setMenu(undefined); }}>
+        <button disabled={replayMode} aria-expanded={drawerOpen} aria-controls="mission-drawer" onClick={() => { setDrawer(value => !value); setMenu(undefined); }}>
           <Icon name="config" />任务编排</button>
-        <button onClick={() => open('site')}><Icon name="map" />场地与对齐</button>
-        <button className="summary-pill" onClick={() => open('site')} title={activeMap?.name ?? '内联场地'}>
-          <span>{activeMap?.name ?? '内联场地'}</span><Badge state={run.log.state} /></button>
+        <button disabled={replayMode} onClick={() => open('site')}><Icon name="map" />场地与对齐</button>
+        {replayContext ? <div className="command-replay">
+          <span className="badge replay-label">离线回放</span>
+          {replayContext.mapName && <span className="replay-file" title={replayContext.mapName}>{replayContext.mapName}</span>}
+          <button type="button" className="replay-exit" disabled={busy} onClick={exitReplay}>退出回放</button>
+        </div> : <button className="summary-pill" onClick={() => open('site')} title={activeMap?.name ?? '内联场地'}>
+          <span>{activeMap?.name ?? '内联场地'}</span><Badge state={run.log.state} /></button>}
       </div>
       <div className="command-group command-options">
-        <button className="online-pill" onClick={() => open('connections')} title="服务与连接">
-          <i className={drones.some(online) ? 'online' : ''} />{drones.filter(online).length}/{drones.length} 在线</button>
-        {health && <span className="pill" title={health.loaded_plugins + ' 个插件已加载'}>{clockLabel(health.clock_mode)}</span>}
-        {health?.status === 'degraded' && !!health.plugin_errors.length &&
+        {!replayMode && <button className="online-pill" onClick={() => open('connections')} title="服务与连接">
+          <i className={liveDrones.some(online) ? 'online' : ''} />{liveDrones.filter(online).length}/{liveDrones.length} 在线</button>}
+        {replayContext ? <span className="pill">{clockLabel(replayContext.clockMode)}</span> :
+          health && <span className="pill" title={health.loaded_plugins + ' 个插件已加载'}>{clockLabel(health.clock_mode)}</span>}
+        {!replayMode && health?.status === 'degraded' && !!health.plugin_errors.length &&
           <button className="danger plugin-health" onClick={() => setDialog('plugin-health')}>插件降级 · {health.plugin_errors.length}</button>}
         <select aria-label="地图引擎" value={engine} onChange={event => { setEngine(event.target.value); setMenu(undefined); }}>
           {engines.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
@@ -701,7 +788,7 @@ export default function App() {
         <button onClick={() => { setPanels(initialPanels); setFocused(false); zIndex.current = 22; }}>复位布局</button>
       </div>
       <div className="command-group command-execute">
-        <button className="primary" disabled={restoring || run.running || busy || filtering} onClick={requestLaunch}>
+        <button className="primary" disabled={replayMode || restoring || run.running || busy || filtering} onClick={requestLaunch}>
           <Icon name="play" />启动任务</button>
       </div>
       <div className="command-group command-safety" role="group" aria-label="安全控制区">
@@ -713,7 +800,7 @@ export default function App() {
     <input ref={fileInput} type="file" hidden accept=".geojson,.json,application/json" aria-label="选择地图文件" onChange={event => {
       const file = event.target.files?.[0];
       event.target.value = '';
-      if (!file || airspace.draft || busy || run.running) return;
+      if (!file || replayMode || airspace.draft || busy || run.running) return;
       void mapAction(async () => {
         let data: unknown;
         try { data = JSON.parse(await file.text()); } catch { throw new ApiError('地图文件不是有效的 JSON。'); }
@@ -726,15 +813,15 @@ export default function App() {
       });
     }} />
     <div className="map-workspace">
-    <MapSurface registry={registry} engine={engine} scene={scene} mode={viewMode} basemap={basemap} grid={grid}
+    <MapSurface registry={registry} engine={engine} scene={scene} mode={viewMode} basemap={replayMode ? 'dark-grid' : basemap} grid={grid}
       onFallback={() => { setEngine('flat-2d'); notify('Cesium 地图无法渲染，已切换到 ENU 平面。', true); }}
       callbacks={{ onCursorMove: setCursor, onCameraChange: setCamera, onMapClick: mapClick,
         onMapDblClick: () => completeDrawing(draft), onSelectEntity: (kind, id) => select({ kind, id }),
         onContextMenu: (point, x, y) => {
-          if (run.running) setMenu({ point, x, y });
+          if (!replayMode && run.running && !reviewing) setMenu({ point, x, y });
         } }} />
     <div className="map-toolbar">
-    {!!alerts.length && <aside className="critical-banner" role="alert">
+    {!replayMode && !!alerts.length && <aside className="critical-banner" role="alert">
       <div><strong>严重告警</strong><ul>{alerts.map(alert => <li key={alert.id}>{alert.text}</li>)}</ul></div>
       <button aria-label="关闭严重告警" onClick={() => setAlerts([])}>×</button>
     </aside>}
@@ -742,10 +829,10 @@ export default function App() {
       <button onClick={() => { setFollowDroneId(null); registry.active?.fitScene(drones.length ? drones.map(drone => drone.pose) : undefined); }}>
         <Icon name="locate" />定位机队</button>
       <button onClick={toggleFocus}><Icon name="focus" />{focused ? '退出专注' : '专注地图'}</button>
-      <button onClick={() => { setSceneTab('draw'); showPanel('left'); }}><Icon name="draw" />标绘工具</button>
+      <button disabled={replayMode} onClick={() => { setSceneTab('draw'); showPanel('left'); }}><Icon name="draw" />标绘工具</button>
       <button onClick={() => { setSceneTab('layers'); showPanel('left'); }}><Icon name="layers" />业务图层</button>
     </nav>
-    {airspace.draft && <section className="airspace-draft" aria-label="空域草稿">
+    {!replayMode && airspace.draft && <section className="airspace-draft" aria-label="空域草稿">
       <strong>空域草稿</strong>
       <fieldset className="setup-fields" disabled={busy || run.running || restoring}>
         <label>修订名称<input aria-label="空域修订名称" value={airspace.draft.name}
@@ -756,7 +843,7 @@ export default function App() {
         <button className="primary" disabled={tool !== 'select'} onClick={saveEditedMap}>保存并激活空域版本</button>
       </fieldset>
     </section>}
-    {tool !== 'select' && <div className="draw-banner">
+    {!replayMode && tool !== 'select' && <div className="draw-banner">
       <Icon name="draw" /><b>{monitorPick ? '地图选点 · ' + monitorPick.label :
         toolNames[tool] + (schemaName ? ' · ' + (schemaFields.find(field => field.name === schemaName)?.label ?? '') : '')}</b>
       {monitorPick ? <span>单击地图确定位置</span> : <span>{draft.length} 个顶点 · {metrics.length.toFixed(2)} m</span>}
@@ -766,28 +853,31 @@ export default function App() {
       <button onClick={exitDrawing}>退出标绘</button>
     </div>}
     </div>
-    {(!focused && (!drawer || tool === 'select')) && <>
+    {(!focused && (!drawerOpen || displayTool === 'select')) && <>
       <FloatingPanel title="场景与标绘" icon={<Icon name="layers" />} dock="left" panel={panels.left} safeTop={safeTop}
         onChange={values => patchPanel('left', values)} onRaise={() => patchPanel('left', { z: ++zIndex.current })}>
-        <ScenePanel tab={sceneTab} setTab={setSceneTab} drones={drones} targets={targets} items={sceneTab === 'draw' ? items : sceneItems}
+        <ScenePanel tab={sceneTab} setTab={setSceneTab} drones={drones} targets={targets} readOnly={replayMode}
+          items={!replayMode && sceneTab === 'draw' ? items : sceneItems}
           obstacles={obstacles} layers={layers} changeLayer={key => setLayers(previous => ({ ...previous, [key]: !previous[key] }))}
-          tool={tool} drawInto={drawInto} selection={selection} select={select} running={run.running || restoring || busy} choices={choices}
+          tool={displayTool} drawInto={drawInto} selection={selection} select={select} running={run.running || restoring || busy} choices={choices}
           updateItem={updateItem}
           removeItem={id => setItems(previous => previous.filter(item => item.item_id !== id))} />
       </FloatingPanel>
       <FloatingPanel title="运行监控与详情" icon={<Icon name="monitor" />} dock="right" panel={panels.right} safeTop={safeTop}
         onChange={values => patchPanel('right', values)} onRaise={() => patchPanel('right', { z: ++zIndex.current })}>
         <MonitorPanel tab={monitorTab} setTab={setMonitorTab} run={run} drones={drones} frame={displayFrame}
-          detail={chosen} focus={focusMap} validation={validation} onIssue={focusIssue} error={error}
+          detail={chosen} focus={focusMap} validation={replayMode ? null : validation} onIssue={focusIssue} error={replayMode ? '' : error}
           followId={followDroneId} follow={id => setFollowDroneId(previous => previous === id ? null : id)}
           showCamera={id => { setCameraDroneId(id); showPanel('camera'); }} recover={recoverDrone} busy={busy || restoring} />
       </FloatingPanel>
       <FloatingPanel title="执行时间轴" icon={<Icon name="timeline" />} dock="bottom" panel={panels.bottom} safeTop={safeTop}
         onChange={values => patchPanel('bottom', values)} onRaise={() => patchPanel('bottom', { z: ++zIndex.current })}>
-        <TimelinePanel run={run} clockMode={health?.clock_mode} selectedNodeId={selectedNodeId} pickNode={pickNode} />
+        <TimelinePanel run={run} clockMode={replayContext ? replayContext.clockMode : health?.clock_mode}
+          selectedNodeId={selectedNodeId} pickNode={pickNode} archive={{ fileName: replayContext?.fileName,
+            loadDisabled: busy || restoring, save: saveReplay, load: file => void loadReplayFile(file), exit: exitReplay }} />
       </FloatingPanel>
     </>}
-    <CameraPanel drones={drones} selection={cameraDroneId} setSelection={setCameraDroneId}
+    <CameraPanel drones={liveDrones} reviewing={reviewing} replayMode={replayMode} selection={cameraDroneId} setSelection={setCameraDroneId}
       panel={focused ? { ...panels.camera, open: false } : panels.camera} safeTop={safeTop}
       onChange={values => patchPanel('camera', values)} onRaise={() => patchPanel('camera', { z: ++zIndex.current })} />
     <nav className="map-controls" aria-label="地图工具">
@@ -798,12 +888,12 @@ export default function App() {
       <button title="初始视角" onClick={() => { setFollowDroneId(null); registry.active?.resetView(); }}><Icon name="home" /></button>
       <button title="切换 3D / 2D" disabled={engine === 'flat-2d'} onClick={() => setViewMode(viewMode === '3d' ? '2d' : '3d')}>
         {engine === 'flat-2d' ? '2D' : viewMode.toUpperCase()}</button>
-      <details className="basemap-picker"><summary title="切换底图"><Icon name="layers" /></summary><div>
+      {!replayMode && <details className="basemap-picker"><summary title="切换底图"><Icon name="layers" /></summary><div>
         {([['tianditu-img', '天地图影像'], ['tianditu-vec', '天地图矢量'], ['dark-grid', '离线网格']] as [Basemap, string][]).map(([id, label]) =>
           <button key={id} className={basemap === id ? 'selected' : ''} onClick={event => {
             setBasemap(id); event.currentTarget.closest('details')!.open = false;
           }}>{label}</button>)}
-      </div></details>
+      </div></details>}
       <button title="ENU 网格" aria-pressed={grid} onClick={() => setGrid(!grid)}><Icon name="grid" /></button>
       <button title="全屏" onClick={() => {
         const action = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
@@ -821,18 +911,18 @@ export default function App() {
       </div>
     </footer>
     </div>
-    {menu && run.running && <DispatchCard key={menu.x + ':' + menu.y + ':' + menu.point.x + ':' + menu.point.y}
+    {menu && run.running && !reviewing && <DispatchCard key={menu.x + ':' + menu.y + ':' + menu.point.x + ':' + menu.point.y}
       menu={menu} safeTop={safeTop} altitude={boundedAlt(displayFrame)} choices={choices} close={() => setMenu(undefined)} submit={inject} />}
     {toast && <aside className={'toast ' + (toast.warn ? 'warn' : '')} role="status"><span>{toast.text}</span>
       <button aria-label="关闭提示" onClick={() => setToast(undefined)}>×</button></aside>}
-    <MissionDrawer open={drawer} close={() => setDrawer(false)} location={location} navigate={navigate}
+    <MissionDrawer open={drawerOpen} close={() => setDrawer(false)} location={location} navigate={navigate}
       task={task} taskId={taskId} tasks={plugins.task} mode={frame.mode} taskCompatible={taskCompatible}
       taskValue={taskValue} setTask={setTaskValue} pickTask={pickTask}
       refreshPlugins={() => void refreshPlugins()} loadingPlugins={loadingPlugins}
       planner={planner} planners={compatible.planner} plannerValue={plannerValue} setPlanner={setPlannerValue}
       pickPlanner={id => { if (id !== plannerId) { setPlannerId(id); setPlannerValue({}); } }}
       monitors={monitors} monitorOptions={compatible.monitor} setMonitors={setMonitors}
-      drones={drones} selectedDrones={selectedDrones} toggleDrone={id => {
+      drones={liveDrones} selectedDrones={selectedDrones} toggleDrone={id => {
         chosenOnce.current = true;
         setSelectedDrones(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id]);
       }} refresh={() => void refresh(true)} items={items} clearItems={() => { setItems([]); setSelection(EMPTY_SELECTION); }}
@@ -843,7 +933,7 @@ export default function App() {
       setup={setup} presets={presets} loadSetup={loadSetup} />
     {dialog === 'site' && <SiteDialog active={activeMap} maps={maps} frame={frame} editAirspace={editAirspace}
       draft={!!airspace.draft} focusField={siteFocus} chosenMap={id => void mapAction(() => activate(id))}
-      importMap={() => fileInput.current?.click()} importMapFromSim={importMapFromSim} drones={drones}
+      importMap={() => fileInput.current?.click()} importMapFromSim={importMapFromSim} drones={liveDrones}
       refresh={() => void refresh(true)} transform={alignment} setTransform={setAlignment} telemetryFrame={telemetryFrame}
       applyAlignment={() => void mapAction(async () => {
         if (activeMap) await activate(activeMap.map_id, alignment, false);
@@ -864,7 +954,7 @@ export default function App() {
       </dl>
     </Modal>}
     {dialog === 'connections' && <ConnectionsDialog close={() => setDialog(null)} connect={connect} refresh={() => void refresh(true)}
-      busy={busy || restoring} error={error} plugins={plugins.drone} drones={drones} running={run.running} />}
+      busy={busy || restoring} error={error} plugins={plugins.drone} drones={liveDrones} running={run.running} />}
     {dialog === 'plugin-health' && health && <Modal title="插件加载失败" onClose={() => setDialog(null)}>
       <div className="plugin-errors">{health.plugin_errors.map(({ path, plugin_id, error }, index) =>
         <article className="telemetry" key={path + ':' + index}>

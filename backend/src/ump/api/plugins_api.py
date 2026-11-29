@@ -4,6 +4,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from ump.core.config import SystemConfig
 from ump.core.models import DroneState, ExternalMap, FleetTransform, FrameConfig, parse_external_map
 from ump.core.registry import PLUGIN_TYPES
 from ump.interfaces import DronePlugin
@@ -37,6 +38,18 @@ class ImportSimMapRequest(BaseModel):
 
 class DroneRecoveryRequest(BaseModel):
     action: Literal["standby", "RTL"]
+
+
+class SystemConfigResponse(BaseModel):
+    config_path: str | None
+    config: SystemConfig
+
+
+@router.get("/config")
+async def get_system_config(request: Request) -> SystemConfigResponse:
+    platform = request.app.state.platform
+    path = platform.config_path
+    return SystemConfigResponse(config_path=str(path) if path is not None else None, config=platform.config)
 
 
 @router.get("/plugins")

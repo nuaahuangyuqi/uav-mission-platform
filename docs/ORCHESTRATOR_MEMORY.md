@@ -7,18 +7,21 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M19_TIMELINE_SCRUB_REPLAY`（前端执行时间轴拖动回看 + 拖至末尾自动回归实时 + 默认实时模式）
-* **当前子状态**：`PROMPT_ISSUED`（2026-11-30 已向用户输出 Codex 执行提示词，等待 Codex 实装与自验后回报）
-* **本次下发核心目标**：
-  1. 纯前端改造（零后端/仿真器改动），在 `frontend/src/api/useRun.ts`（或独立轻量缓冲模块）为当前运行维护有界内存时间线历史帧（含 `world`、`plan` 引用、轨迹截断长度、`covered_cells` 共享池计数、事件时间戳）；
-  2. 默认实时模式（`playbackIndex === null`）；向左拖动滑块或操作回放控件切入回看模式，后台 WS 静默续录不抢焦点；拖至最右端或点击「回到实时」无缝切回实时模式；任务结束后保留历史帧支持复盘，开启新任务时清空；
-  3. 地图（Cesium + Canvas 2D）、监控面板与时间轴甘特节点在回看模式下同步呈现历史时刻，且 `CesiumMapEngine` 在回看模式禁用位姿平滑插值（`instantPose: true`）避免拖影；顶部安全控制（悬停/返航急停）、任务运行态与告警始终绑定实时态；
-  4. 前端构建（`tsc --noEmit` + `npm run build`）与红线零违规验证通过。
-* **重点待查验收项**：
-  1. `covered_cells` 与 `tracks` 均采用共享存储 + 索引计数，绝不每帧深拷贝大数组；
-  2. 实时模式（运行中与非运行态）行为与改前 100% 一致；任务结束后仍可拖动回看；
-  3. 回看模式下禁用地图右键事件注入/单机恢复误操作，且 UI 明确标识回看状态；
-  4. `frontend/` 类型检查与 Vite 生产构建全绿，无后端越界修改。
+* **当前所处阶段**：`M21_L1_SEARCH_DELIVERY_OPTIMIZATION`（异构搜投调度 L1 效率优化：消除重复搜索 + 全场联合补看 + 查证投送流水线并行 + 2.5D 高位跨障转场）
+* **当前子状态**：`FIX_REQUIRED`（`M21_FIX1_ISSUED`：2026-11-30 独立验收发现 `planner.plan()` 耗时 `5.32s` 超过测试 4.0s 门禁与内核 5.0s 算法超时红线，已输出最小返工指令）
+* **独立验收实测结论**：
+  - 红线扫描（跨层 import / `time.time()` / Pydantic v1）Python 源码零命中；改动严格限定在 M21 范围；64×64 m 四机扫描航程缩短 36.28%；
+  - `pytest backend/tests/test_m9_fov_search_and_camera_ui.py backend/tests/test_m15_cargo_search_delivery.py backend/tests/test_m17_recon_confirm_delivery.py -q`：`2 failed, 16 passed (143.69s)`；
+  - M15 失败用例单独复跑通过（`1 passed in 19.63s`，属仿真瞬态断开）；
+  - **【阻塞缺陷 #1】**：`test_m17_heterogeneous_plan_validation_and_static_relooks` 失败（`backend/tests/test_m17_recon_confirm_delivery.py:101`，`5.32s >= 4.0s`）。`cProfile` 实测根因：`choose_best_sweep_options()`（`fov_search.py:134`）对每机枚举 8 组合并调用 8 次全量 A* `sweep_route()`（叠加后续重复调用共 40 次 `sweep_route`、231 次网格 A*、18.3 万次未 prepare 的 Shapely 几何判交），占总耗时 80%+。
+* **并行项备忘**：
+  - `M20_REPLAY_FILE_SAVE_LOAD`（前端单文件回看导出/离线回放，待独立验收）；
+  - `M22_SYSTEM_CONFIG`（系统总配置 `ump.yaml` + `core/config.py` + 分离式 `plan/replan` 与按规划器覆盖超时 + `docs/SYSTEM_CONFIG.md`，已输出 Codex 指令，建议在 `M21_FIX1` 之后顺序执行）。
+* **M21_FIX1 返工要求**：
+  1. `fov_search.py`：`choose_best_sweep_options()` 先用纯 1D 线段裁剪 + 障碍绕行惩罚系数快速评估 8 组合排序，再仅对最优可行组合执行 1 次真实 `sweep_route()` 校验（替代 8 次全量 A*）；
+  2. `routing.py`：`flight_space()` 中对 `fence` 与 `blocked` 调用 `shapely.prepare(...)` 加速 A* 判交；
+  3. `recon_confirm_delivery_planner/plugin.py`：`plan()` 中避免对同一扫描节点重复调用 `sweep_route()`；
+  4. 复跑 `test_m17_recon_confirm_delivery.py` 与 `test_m9_fov_search_and_camera_ui.py` 验证 `plan()` 耗时压至 `< 1.5s` 且全部通过，并更新 `docs/HANDOFF.md`。
 
 ---
 
@@ -39,6 +42,7 @@
 * **M16（载荷与连接只读解耦 + 搜索覆盖防闪烁/防破面与 3D 视野遮挡修复）**：`APPROVED`（执行端启动装配载荷与 RJSF 连接表单、Cesium 同步单图元原子替换与地表分层拉开、PyBullet 高密度深度反投影 + 3D 视线遮挡裁剪与净空覆盖率统计）。
 * **M17（64×64m 17 障碍 6 机异构“侦察—查证—处置”跨机协同链 + 遮挡感知盲区补看）**：`APPROVED`（2026-11-30：`22 passed` (60.19s)、红线全绿；新增 `recon_delivery_64x64.json`、`recon_confirm_delivery`、`recon_confirm_delivery_planner`、`coverage_gap_monitor` 与 `recon_delivery_6uav` 启动预设）。
 * **M18（四层轻量级统一日志与一键排障体系 + 适配器异常透传 + PyBullet 碰撞空值修复）**：`APPROVED`（2026-11-30：`15 passed` (2.63s)、`launch.py --dry-run` 与 `diagnose_run.py` 通过、AST 红线零违规）。
+* **M19（前端执行时间轴拖动回看 + 末尾回归实时 + 默认实时模式）**：`APPROVED`（2026-11-30：`tsc --noEmit` + Vite 构建 1.75s 全绿、`frontend/scripts/check-timeline.mjs` 断言全绿；`timelineHistory.ts` 实现轨迹/覆盖共享池切片与 2:1 降采样，`CesiumMapEngine` 支持 `instantPose` 无拖影定位）。
 
 ---
 

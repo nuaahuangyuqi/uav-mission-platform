@@ -10,8 +10,13 @@ HEARTBEAT_TIMEOUT = 3.0
 
 
 class WorldStore:
-    def __init__(self, clock: ClockProvider, initial: WorldKB | None = None) -> None:
+    def __init__(
+        self, clock: ClockProvider, initial: WorldKB | None = None, *, heartbeat_timeout: float = HEARTBEAT_TIMEOUT,
+    ) -> None:
+        if not math.isfinite(heartbeat_timeout) or heartbeat_timeout <= 0:
+            raise ValueError("heartbeat_timeout 须为正有限数")
         self._clock = clock
+        self._heartbeat_timeout = heartbeat_timeout
         self._lock = asyncio.Lock()
         self._started_at = clock.now()
         self._kb = initial.model_copy(deep=True) if initial is not None else WorldKB(
@@ -107,7 +112,7 @@ class WorldStore:
         async with self._lock:
             now = self._clock.now()
             for drone_id, drone in self._kb.drones.items():
-                if drone.status != "OFFLINE" and now - drone.last_heartbeat_ts > HEARTBEAT_TIMEOUT:
+                if drone.status != "OFFLINE" and now - drone.last_heartbeat_ts > self._heartbeat_timeout:
                     self._kb.drones[drone_id] = drone.model_copy(update={"status": "OFFLINE", "manual_standby": False})
                     events.append(SystemEvent(
                         event_id=uuid4().hex, event_type="DRONE_OFFLINE", source=drone_id,

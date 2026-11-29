@@ -234,6 +234,9 @@ def build_backend_spec(
         "UMP_SIM_BASE_URL": f"http://{sim_spec.host}:{sim_spec.port}",
         "UMP_CORS_ORIGINS": f"http://localhost:{frontend_port},http://127.0.0.1:{frontend_port}",
     }
+    if config_file := be_cfg.get("config_file"):
+        path = Path(str(config_file)).expanduser()
+        env["UMP_CONFIG_PATH"] = os.getenv("UMP_CONFIG_PATH", str((REPO_ROOT / path).resolve()))
     if be_cfg.get("sync_sim_drones", True):
         env["UMP_DEFAULT_DRONES"] = ",".join(sim_drones)
     if be_cfg.get("db_path"):

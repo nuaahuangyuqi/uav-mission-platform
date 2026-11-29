@@ -83,7 +83,7 @@ export type RunState = { state: string; failure_reason: string | null; finished?
 export type MissionStatus = RunState & { run_id: string; active_graph: PlanGraph | null };
 export type SystemEvent = {
   event_id: string; event_type: string; source: string; timestamp: number;
-  severity: 'INFO' | 'WARN' | 'CRITICAL'; payload: Config;
+  severity: 'INFO' | 'WARN' | 'CRITICAL'; payload: Config; trigger_replan?: boolean;
 };
 export type Stream = (
   | { type: 'world_snapshot'; data: World }

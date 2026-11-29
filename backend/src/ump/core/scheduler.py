@@ -71,11 +71,18 @@ class PlanScheduler:
         algorithm_timeout: float | None = None,
         replan_failure_policy: Literal["abort", "reject"] = "abort",
         task_plugin: TaskPlugin | None = None,
+        plan_timeout: float | None = None,
+        replan_timeout: float | None = None,
+        cancel_timeout: float = 3.0,
     ) -> None:
-        if not math.isfinite(tick_interval) or tick_interval <= 0:
-            raise ValueError("tick_interval 须为正有限数")
-        if algorithm_timeout is not None and (not math.isfinite(algorithm_timeout) or algorithm_timeout <= 0):
-            raise ValueError("algorithm_timeout 须为正有限数")
+        for name, value in (("tick_interval", tick_interval), ("cancel_timeout", cancel_timeout)):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} 须为正有限数")
+        for name, value in (
+            ("algorithm_timeout", algorithm_timeout), ("plan_timeout", plan_timeout), ("replan_timeout", replan_timeout),
+        ):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} 须为正有限数")
         if replan_failure_policy not in {"abort", "reject"}:
             raise ValueError("replan_failure_policy 须为 abort 或 reject")
         self.clock = clock
@@ -87,6 +94,9 @@ class PlanScheduler:
         self.monitors = monitors
         self.tick_interval = tick_interval
         self.algorithm_timeout = algorithm_timeout
+        self.plan_timeout = plan_timeout
+        self.replan_timeout = replan_timeout
+        self.cancel_timeout = cancel_timeout
         self.replan_failure_policy = replan_failure_policy
         self.task_plugin = task_plugin
         self.state: SchedulerState = "IDLE"
@@ -140,6 +150,8 @@ class PlanScheduler:
                         for (plugin, options), plugin_id in zip(self.monitors, monitor_ids, strict=True)
                     ],
                     "algorithm_timeout": self._algorithm_budget(), "replan_failure_policy": self.replan_failure_policy,
+                    "plan_timeout_sec": self._plan_budget(), "replan_timeout_sec": self._replan_budget(),
+                    "cancel_timeout_sec": self.cancel_timeout, "tick_interval_sec": self.tick_interval,
                 })
                 recording = True
                 runtime.enter_context(self.recorder.runtime_log())
@@ -172,7 +184,8 @@ class PlanScheduler:
                     consumer = group.create_task(self._consume_events(events, replans, mission))
                     solve_started = perf_counter()
                     initial_plan = group.create_task(self._call_algorithm(
-                        planner.plan, mission.model_copy(deep=True), world, config.model_copy(deep=True)
+                        planner.plan, mission.model_copy(deep=True), world, config.model_copy(deep=True),
+                        timeout_sec=self._plan_budget(),
                     ))
                     stopping = group.create_task(self._stopping.wait())
                     try:
@@ -241,11 +254,20 @@ class PlanScheduler:
     def _algorithm_budget(self) -> float:
         return ALGORITHM_TIMEOUT if self.algorithm_timeout is None else self.algorithm_timeout
 
-    async def _call_algorithm(self, algorithm: Callable[..., T], *args: Any) -> tuple[T | None, float, str | None]:
+    def _plan_budget(self) -> float:
+        return self._algorithm_budget() if self.plan_timeout is None else self.plan_timeout
+
+    def _replan_budget(self) -> float:
+        return self._algorithm_budget() if self.replan_timeout is None else self.replan_timeout
+
+    async def _call_algorithm(
+        self, algorithm: Callable[..., T], *args: Any, timeout_sec: float | None = None,
+    ) -> tuple[T | None, float, str | None]:
         # 算法预算和求解耗时使用单调时钟，仿真倍速只影响任务逻辑时长。
         started = perf_counter()
+        budget = self._algorithm_budget() if timeout_sec is None else timeout_sec
         try:
-            output = await asyncio.wait_for(asyncio.to_thread(algorithm, *args), self._algorithm_budget())
+            output = await asyncio.wait_for(asyncio.to_thread(algorithm, *args), budget)
         except Exception as exc:
             # 算法线程只拿快照，超时后即使晚返回也无法修改运行中的图。
             logger.exception("规划算法 %s 异常或超时", algorithm.__name__)
@@ -455,7 +477,7 @@ class PlanScheduler:
     async def _cancel_command(self, job: _Execution) -> bool:
         assert job.cmd_id is not None
         started = perf_counter()
-        confirmed = await self.drones[job.drone_id].cancel_skill(job.cmd_id)
+        confirmed = await self.drones[job.drone_id].cancel_skill(job.cmd_id, timeout_sec=self.cancel_timeout)
         self._record_command(job, "cancel", "CONFIRMED" if confirmed else "UNCONFIRMED",
                              None if confirmed else "未收到刹停确认", latency_ms=_elapsed_ms(started))
         return confirmed
@@ -631,7 +653,7 @@ class PlanScheduler:
             try:
                 patch, solve_time, failure = await self._call_algorithm(
                     planner.replan, mission.model_copy(deep=True), kb, event.model_copy(deep=True), graph,
-                    config.model_copy(deep=True),
+                    config.model_copy(deep=True), timeout_sec=self._replan_budget(),
                 )
                 async with self._lock:
                     if self.state in TERMINAL_STATES:

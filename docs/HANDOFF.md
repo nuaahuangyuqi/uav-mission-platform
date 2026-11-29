@@ -27,6 +27,11 @@
 | M17 | 六机多障碍场景与视觉覆盖测绘 | `IN_PROGRESS` | — | 19 项仿真和 12 项后端测试通过，实测六机接入与四区预检 |
 | M18 | 四层日志、任务现场包与一键诊断 | `DONE` | 2026-11-30 | 15 项专项测试、启动预览及最新任务诊断通过 |
 | 六机运行故障修复 | 指令下发、覆盖遥测、物理状态读取与退出记录 | `DONE` | 2026-11-30 | 改前复现超时，改后 GUI 145 秒和最终无头 160 秒分别收到 116 / 143 条启动回执 |
+| 执行时间轴回看 | 历史帧拖动、步进、播放与自动回实时 | `DONE` | 2026-11-30 | TypeScript、生产构建和时间线逻辑断言通过 |
+| 回放档案 | 保存单个 JSON 与加载本地文件离线回放 | `DONE` | 2026-11-30 | TypeScript、生产构建和档案往返断言通过 |
+| M21 | 异构搜索与物资投送调度 L1 效率优化 | `DONE` | 2026-11-30 | 四机扫描航程缩短 36.28%，定向回归 18 项通过 |
+| M21_FIX1 | 缩短异构搜投初始规划耗时 | `DONE` | 2026-11-30 | `plan()` 实测 0.304 秒，M17／M9 共 9 项通过 |
+| M22 | 系统总配置与分阶段超时 | `DONE` | 2026-11-30 | 15 项通过，启动预览显示后端配置路径 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -132,6 +137,21 @@
 | `pybullet_sim/{__main__,service,flight}.py`、`sim_server/{__main__,service}.py` | 各仿真进程独立配置日志。PyBullet 记录关键路由、物理调用耗时及异常堆栈，运动学仿真记录拒绝和步进故障 |
 | `pybullet_sim/{service,flight}.py`、`sim_drone_adapter/plugin.py`、`virtual_target_and_battery/plugin.py`、`core/scheduler.py` | 仿真端按连接发送新增覆盖观测并重读瞬态失败的机体状态。适配器复用指令 ID 重试并逐帧让出事件循环。监控器在工作线程计算覆盖。调度器分别记录停止原因和执行端回执 |
 | `scripts/diagnose_run.py` | 从实验目录读取结论、配置、事件及指令，用 `cmd_id` 在指定启动会话中定位仿真日志 |
+| `frontend/src/state/timelineHistory.ts`、`api/useRun.ts` | WebSocket 快照按运行进入时间线。缓冲共享轨迹、覆盖格和图引用，控制台读取实时数据或选中帧 |
+| `frontend/src/components/{ConsolePanels,CameraPanel}.tsx`、`styles/console.css` | 时间轴滑块、步进、4 fps 播放和关键事件刻度，联动甘特图、监控及相机实时提示 |
+| `frontend/src/App.tsx`、`map/{types,engines/CesiumMapEngine}.ts` | 展示取选中帧，顶部机群、急停和告警取实时数据。Cesium 回看即时定位，Canvas 沿用即时绘制 |
+| `frontend/src/state/replayArchive.ts` | 定义 JSON V1，按对象引用合并共享池，校验并还原帧、全量事件和场地 |
+| `frontend/src/api/useRun.ts`、`state/timelineHistory.ts` | 按需读取最新档案快照，切换在线与离线数据源，离线播放停在末帧 |
+| `frontend/src/App.tsx`、`components/{ConsolePanels,CameraPanel}.tsx`、`styles/console.css` | 提供下载、文件选择与退出入口。离线地图只读、暂停机群轮询和相机取图，退出恢复真实场地和编辑界面 |
+| `backend/src/ump/algorithms/fov_search.py` | 提供中心幅宽、末端收口和转场高度比较。按扫描段几何代价排列八种起扫组合，依次验证至首条可飞航线。技能从节点参数还原扫描和断点 |
+| `backend/src/ump/algorithms/routing.py` | 用 Shapely Prepared Geometry 加速围栏和障碍物判交。Y 轴扫描的交换坐标空间也建立索引 |
+| `plugins/monitors/coverage_gap_monitor/plugin.py` | 等整个搜索区或全部分区完成，再读取视觉覆盖率和轮次标记，通过 `KBDelta` 和事件请求运行期补看 |
+| `plugins/planners/recon_confirm_delivery_planner/{plugin,visibility}.py` | 初始构链和联合视野复用按节点 ID 保存的扫描航线。合并进场和扫描可见性，分配共享盲区的补看点。投送机可提前进场，在 `DROP_PAYLOAD` 节点等待查证，故障移交沿用这条依赖 |
+| `plugins/planners/cargo_search_delivery_planner/plugin.py` | 共用 L1 扫描与 2.5D 转场，为低高度首个扫描点显式接入垂直下降航段 |
+| `ump.yaml`、`backend/src/ump/core/config.py` | 校验平台、调度、知识库和插件配置，合并环境变量并按规划器 ID 解析超时 |
+| `backend/src/ump/core/{scheduler,world_store,event_bus,registry}.py` | 接收阶段预算、刹停时限、逻辑心跳与防抖阈值。注册 HTTP 规划器时解析客户端时限 |
+| `backend/src/ump/{main,api/missions_api,api/plugins_api}.py` | 后端启动加载配置，任务启动时解析所选规划器预算，API 提供只读配置快照 |
+| `launch.yaml`、`scripts/launch.py`、`docs/SYSTEM_CONFIG.md` | 将配置文件路径传给后端，记录字段、覆盖顺序和任务排障入口 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
@@ -327,6 +347,31 @@ npm run dev
 - `./scripts/diagnose_run.py [实验目录或 run_id] [--session 启动会话目录]` 默认选 `experiments/` 的最新任务和 `experiments/logs/latest`。查历史故障时可用 `--session experiments/logs/<YYYYMMDD_HHMMSS>` 指定当时的会话。
 - `PlanScheduler.stop(mode="HOVER", *, source="operator")` 默认记录操作员急停。平台收尾传入 `source="shutdown"`，事件带 `requested_by`。`commands.jsonl` 的 `EMERGENCY_HOVER_UNCONFIRMED` / `EMERGENCY_RTL_UNCONFIRMED` 表示执行端未确认，原指令仍可按 ID 对账。
 
+### 执行时间轴回看入口
+
+- `useRun()` 提供 `history`、`playbackIndex: number | null`、`playing` 与 `seek(index: number)`、`togglePlayback()`、`returnToLive()`。`null` 跟随最新帧，事件刻度定位到首个时间戳不早于该事件的帧。切到末帧立即回实时。
+- `recordFrame(history, world, plan, nodeRoutes)` 保存 `timestamp`、`elapsedSec`、轻量 `world`、最近收到的图及航段引用、`trackCounts`、`coveredCellCount`。`restoreWorld(frame)` 和 `restoreTracks(frame, tracks, trackDropped)` 用截止长度还原地图数据。控制用 `liveWorld`、`livePlan` 和 `liveEvents`，`MapSceneSnapshot.instantPose` 由回看状态驱动。
+- 运行和构建沿用 M13 前端入口。现有 `/ws/missions/{run_id}` 供给帧与事件，服务地址和端口沿用当前配置。
+
+### 单文件离线回放入口
+
+- `serializeReplayArchive(input): ReplayArchiveV1` 接受时间线、全量事件、运行状态、ISO 保存时间及场地上下文。输出 `schema_version: 1`，帧用索引引用 `plans`、`node_routes_pool`、`covered_pools`，轨迹由 `tracks`、`track_dropped` 和逐帧截止长度还原。
+- `parseReplayArchive(raw: unknown)` 校验版本、帧与共享池范围，返回 `{ timeline, events, runId, log, frame, obstacles, items, clockMode?, mapName? }`。没有计划或覆盖池时相应索引为 `null`，有覆盖池时只取该帧的前缀。
+- `useRun().snapshotForArchive()` 直接读取最新时间线与全量事件。`loadReplay(timeline, events, runId, log)` 断开旧任务订阅并停到末帧，`exitReplay()` 清空离线状态。`seekFrame(history, index, { allowLive: false })` 将下标限制在档案帧范围内。
+
+### M21 搜投规划与联合覆盖入口
+
+- `fov_geometry(altitude, hfov_deg, vfov_deg, pitch_deg, overlap_ratio, *, swath_mode="near")` 默认按近边宽度计算。`choose_best_sweep_options(base, entry_xy, exit_xy=None) -> SearchParams` 选定轴向、行序和首行方向。两个搜投规划器共用中心幅宽和收口规则。
+- `efficient_search_route(base, entry_xy, exit_xy=None) -> tuple[SearchParams, list[Waypoint]]` 同时返回 L1 参数和已验证的航线。异构规划器仅在单次 `plan()` 内按搜索节点 ID 复用航线，重规划仍从技能参数生成航线。
+- `find_joint_static_occluded_cells(area_polygons, routes, altitude, camera, obstacles, *, grid_step_m=1.5, sample_spacing_m=2.0, route_altitudes=None)` 返回全场未见的去重网格。规划器传入各航点实际高度，整条航线同高时可用公共 `altitude`。
+- 运行期覆盖监控先读 `blackboard["task_area_expected_parts"][area_id]`，缺省时根据机群相机与投送载荷推导。区域自身的完成标记可直接通过门槛。异构预设入口为 `./scripts/launch.py --preset recon_delivery_6uav`，默认仿真器、后端、前端端口依次为 9200、8000、5173。
+
+### M22 配置入口
+
+- `load_system_config(config_path: str | Path | None = None, *, root: Path | None = None) -> tuple[SystemConfig, Path | None]` 按显式路径、`UMP_CONFIG_PATH`、仓库 `ump.yaml` 的顺序选一份 YAML。环境变量覆盖文件中的平台和全局预算字段。配置手册见 [SYSTEM_CONFIG.md](SYSTEM_CONFIG.md)。
+- `GET /api/config` 返回 `{config_path, config}`。默认平台任务用 15 秒初始规划预算与 5 秒在线重规划预算。`SystemConfig.resolve_planner_timeouts(id)` 返回应用插件覆盖后的两个值，`resolve_http_planner_timeout(id, manifest_timeout_sec)` 解析远端客户端时限。
+- 直接构造 `PlanScheduler(..., plan_timeout=None, replan_timeout=None, cancel_timeout=3.0)` 时，未提供的阶段预算回退到 `algorithm_timeout`，默认 5 秒。`WorldStore(..., heartbeat_timeout=3.0)` 和 `EventBus(..., debounce_seconds=1.0)` 使用逻辑秒。`PluginRegistry.scan(..., http_timeout_resolver=None)` 沿用清单超时。
+
 ## 4. 解耦与红线合规自检
 
 - [x] 红线 1：双向静态搜索零命中。测试从临时工作目录启动独立仿真进程，平台适配器只通过 HTTP 和 WebSocket 访问。
@@ -358,8 +403,19 @@ npm run dev
 - [x] M17 的启动配置经 CLI 传到独立仿真器，实测平台通过 HTTP 和 WebSocket 接入（红线 1）。测试通过清单查找现有插件（红线 2）。初位采用米制 ENU 和 Pydantic v2 `GroundPose` 校验（红线 3）。遥测继续按仿真 tick 推进（红线 4），覆盖格沿用快照和 `KBDelta` 合并（红线 5），预设通过现有 Schema 表单导入（红线 6）。变更的生产 Python 文件静态扫描跨层导入、直接墙钟及 Pydantic v1 API 均零命中。
 - [x] M18 的 AST 扫描覆盖两套仿真、后端和插件。双向跨层导入、内核和 API 的具体插件导入、直接 `time.time()` 和常用 Pydantic v1 写法均零命中（红线 1、2、4）。指令记录直接读取内核 ENU 参数（红线 3），知识库仍经 `WorldStore` 更新（红线 5）。前端 Schema 管线和依赖清单无差异（红线 6）。运行记录用注入时钟，运维日志用 `logging` 格式化时间，调用耗时用 `perf_counter()`。
 - [x] 六机故障修复的 6 个生产文件通过 AST 检查，双向跨层导入、内核具体插件导入、直接墙钟和 Pydantic v1 导入零命中。适配器仍走 Wire HTTP/WS，覆盖观测仍为 ENU，经原有快照和 `KBDelta` 合并。重试复用 Wire 指令体和请求超时，前端动态 Schema 沿用原管线。
+- [x] 时间轴只消费既有 REST／WS 契约，红线 1、2、5 与 Pydantic v2 沿用服务端基线。位姿和覆盖格使用原 ENU 坐标（红线 3），时钟展示及事件截止以快照时间为准，250 ms 仅用于浏览器回放步进（红线 4）。动态 Schema 入口沿用原实现，常用内置插件 ID 在 `frontend/src` 的 `rg` 扫描零命中（红线 6）。
+- [x] 回放档案只在浏览器读写本地 JSON，红线 1、2、5 与 Pydantic v2 沿用服务端基线。场地、机位与轨迹保留 ENU（红线 3），回放时钟使用档案时间戳，`saved_at` 是文件保存时间（红线 4）。动态 Schema 与 npm 依赖沿用原配置（红线 6）。
+
+- [x] M21 的 AST 扫描覆盖变更文件、内核、API 和仿真器源代码共 42 个 Python 文件。跨层导入、内核或 API 导入具体插件、直接墙钟、坐标转换越层、插件原地写快照和常用 Pydantic v1 调用均零命中。扫描与转场使用米制 ENU／AGL，偏航由 `atan2` 生成。监控通过 `KBDelta` 写入轮次标记，前端继续走动态 Schema。
+- [x] M21_FIX1 复核沿用独立仿真与插件注册边界。Shapely 索引用于本地 ENU 几何，航线缓存只在初始规划调用内存活。逻辑时钟、`KBDelta`、动态 Schema 和 Pydantic v2 契约沿用原入口。性能计时由测试读取单调时钟。
+- [x] M22 对 9 个新增或变更的生产 Python 文件做 AST 检查，跨层及具体插件导入、直接墙钟与常用 Pydantic v1 调用零命中。心跳和防抖依旧通过 `ClockProvider`，几何仍在 ENU 层，知识库更新沿用 `KBDelta`，插件表单仍由 Schema 渲染。配置模型用 Pydantic v2 校验。
 
 ## 5. 实跑测试与客观验收记录
+
+- M22 在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m22_system_config.py backend/tests/test_scheduler.py backend/tests/test_m11_engineering_hardening.py -q && ./scripts/launch.py --dry-run`。结果为 `15 passed, 1 warning in 1.46s`，警告来自 Starlette TestClient 对 httpx 的弃用提示。预览输出包含仓库 `ump.yaml` 的绝对 `UMP_CONFIG_PATH`。测试覆盖配置优先级、非法 YAML、HTTP 预算解析及注册、慢初始规划成功与在线重规划超时拒绝、任务快照和配置查询。启动器验收止于预览。
+- M21_FIX1 运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m17_recon_confirm_delivery.py backend/tests/test_m9_fov_search_and_camera_ui.py -q`。临时 pytest 插件读取原 M17 计时点，并校验用时小于 1.5 秒。首轮 `plan()` 为 0.315 秒，结果为 `1 failed, 8 passed in 63.36s`。几何代价排序改变了起扫顺序，预设现在生成 1 个联合补看点。更新 M17 的场景断言后，用同一命令得 `9 passed in 63.06s`，`plan()` 实测 0.304 秒。M9 原有用例通过，M21 四机扫描航程仍通过缩短至少 30% 的验收。
+- M21 在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m9_fov_search_and_camera_ui.py backend/tests/test_m15_cargo_search_delivery.py backend/tests/test_m17_recon_confirm_delivery.py -q`，首轮 `1 failed, 17 passed in 125.39s`。旧断言要求固定场景至少生成一个静态补看点。诊断显示联合视野后只剩 5 个互不相邻的盲格，均低于 2 格成簇阈值。更新断言后仅复跑变更的用例 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m17_recon_confirm_delivery.py::test_m17_heterogeneous_plan_validation_and_static_relooks -q`，得 `1 passed in 4.03s`。
+- 64×64 米场景的四机扫描航程由 1589.90 m 降至 1013.15 m（36.28%），执行图通过 `Validator.validate_graph`。回归还覆盖 M9 默认扫描和续扫、M15 无头仿真自主投送、M17 两类故障依赖移交，以及首个分区完成时不触发和四区全完成后触发 Round 1。本轮未实测六机端到端总耗时。
 
 - PlanGraph 与 GraphPatch 对比图在 Conda `ump` 中使用 Python 生成 SVG，采用 PingFang SC 与 Menlo 栅格化为 2200 × 1200 PNG。检查了 70 个文字边界与重叠情况，并复查了预览中的中文字形、依赖箭头和状态徽章。本次仅更新配图与交接说明，未运行应用回归测试。
 
@@ -491,8 +547,22 @@ npm run dev
 - 第一轮修复后，同配置无头回放跑满 145 秒，105 次启动获 HTTP 200，后端健康探测中位 0.252 秒、最大 1.772 秒。后段有 7 次指令对账报错和 5 次建连重试，5 条重试指令在收尾时仍未收到启动回执。使用 `ump` 运行临时对照脚本 `/tmp/ump-six-repair.Nr8cX8/replay.py`，参数依次为 `gui baseline-six`、`gui fixed-gui`、`headless fixed-headless`，三次均设 `--seconds 145`。修复后的回放按观察窗口主动收尾。
 - 将覆盖计算移到工作线程并在遥测帧之间让出执行机会后，以 `headless fixed-headless-final --seconds 160` 复测。143 次指令启动均获 HTTP 200，137 次成功完成，余下 6 条在试验收尾获确认并抢占。建连重试、对账失败、节点失败和物理主循环异常均为 0。后端健康探测最大 0.702 秒。最后一条启动时仿真钟为 140.854 秒。日志在 `/tmp/ump-six-repair.Nr8cX8/fixed-headless-final/`，回放止于主动收尾。
 - 最终代码在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m18_logging_and_diagnostics.py backend/tests/test_scheduler.py backend/tests/test_api_m3.py backend/tests/test_drone_adapter_compliance.py backend/tests/test_m9_fov_search_and_camera_ui.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`，`39 passed, 23 warnings in 74.49s`。故障注入覆盖首次建连失败和重试耗尽、读超时对账、瞬态位姿读取失败且无重复物理步、持续位姿失败日志、覆盖首帧与更新、部分急停无回执。回归另覆盖完整的单机 FOV 任务和 5× 适配器契约。警告来自 Gymnasium 的浮点精度和 Starlette TestClient 的依赖弃用提示。
+- 时间轴在 `frontend/` 实跑 `npx tsc --noEmit`、`npm run build` 和 `node scripts/check-timeline.mjs`，均退出 0。Vite 构建耗时 1.20 秒，主 JS 603.79 kB，保留既有 500 kB 体积提示。逻辑脚本覆盖快照和计划引用、事件时间定位、后台追加时锁定回看、末尾回实时、覆盖格去重和共享切片、缩减换池、轨迹裁剪以及 2:1 降采样保留首尾与下标映射。浏览器和仿真联调未纳入本轮验收。
+- 回放档案在 `frontend/` 实跑 `npx tsc --noEmit`、`npm run build`、`node scripts/check-timeline.mjs` 均退出 0。Vite 构建耗时 1.63 秒，主 JS 614.54 kB，保留既有 500 kB 体积提示。脚本验证 JSON 往返、三个共享池去重与引用还原、覆盖格换池、轨迹裁剪偏移、201 条事件与场地元数据保留、离线末帧钳位、错误版本、空帧、越界索引和损坏的障碍物坐标。浏览器交互与仿真联调未纳入本轮验收。
 
 ## 6. 实现决策说明与下一阶段衔接提示
+
+- M22 在后端启动时加载一次系统配置。按需修改 `scheduler.planner_timeouts` 或 `world` 后重启后端。算法和刹停预算按真实时间计，巡检、心跳与防抖按逻辑时间计。某插件有阶段覆盖且未显式指定 HTTP 时限时，默认的客户端时限至少覆盖两个阶段预算中的较大值。任务预算写入现有 `experiments/<YYYYMMDD_HHMMSS>_<run_id>/config_snapshot.json` 的 `config` 对象。
+- M21_FIX1 的 `_sweep_legs()` 只做几何裁剪、回退和收口。被障碍阻断的扫描段间转场以直线距离乘 1.35 估算，候选按该估算排序。完整 `sweep_route()` 仍逐段规划实际转场，首个可行候选通过后即采用。
+- M21 将选定的扫线参数保存在 `FOV_SEARCH_AREA` 节点，续扫和换机从同一航点序列继续。静态补看预算取搜索机数量乘以 `max_static_relook_per_drone`。调联合视野采样可从 `visibility_grid_step_m` 和 `sample_spacing_m` 入手。
+- 转场的升降折算系数在 `efficient_transit()`，默认每上升 1 m 按 2.5 m 水平航程比较。投送待命高度在 `_carrier_delivery_chain()`，以实际查证高度加 2 m 为目标，受场地限高约束。搜索接入和等待期间均使用显式 GOTO 高度。
+- 当实际参与分区的搜索机少于知识库内同角色的无人机，监控需要调用方提供 `task_area_expected_parts`，当前调度器只发布区域多边形。
+
+- 回放文件使用 `ump-replay-<runId>-<YYYYMMDD_HHMMSS>.json`，时间取 UTC。保存使用当前缓冲中全部已保留帧，加载后可以再次导出。离线回放使用网格底图，任务控制、标绘和空域编辑暂停，退出后恢复原有地图、编辑草稿和机群轮询。
+- 离线加载先展示末帧，从末帧播放会从第 0 帧开始，播完停在末帧。在线拖到末尾仍回实时。步进速度继续由 `useRun.ts` 的 `PLAYBACK_INTERVAL_MS` 控制。档案保存相机视野与覆盖格等快照数据，相机面板在离线模式显示提示。
+
+- 时间轴每个运行只留在当前页面内存。WebSocket 重连成功回实时并接续缓冲，任务终态保留缓冲，`begin()` 清空上一任务。刷新页面后从新收到的帧开始记录，同一运行可从 `sessionStorage` 补回最近 1500 点／机的轨迹。事件历史按任务保留，实时记录仍展示最近 200 条。
+- 帧和轨迹上限在 `timelineHistory.ts` 的 `FRAME_LIMIT`（2400）与 `TRACK_LIMIT`（6000／机）调整，播放节奏在 `useRun.ts` 的 `PLAYBACK_INTERVAL_MS`（250）调整。降采样保留首帧、偶数下标和最新帧，旧奇数下标落到相邻前帧。轨迹超限后，早期帧只显示轨迹池里尚存的点。覆盖数组缩减时创建新池，旧帧继续引用原池。
 
 - 机体状态读取遇到 `pybullet.error` 时，若客户端仍在线就只重读一遍位姿和速度。物理步进和控制输入不重放。再次失败时保留原异常，并在日志记录客户端、刚体 ID 和机号映射后退出。由于改前 GUI 回放自然复现的是建连超时，位姿读取失败由故障注入分别验证瞬态恢复和持续失败。
 - PyBullet 在 WS 首帧发送当前覆盖观测，后续按观测 tick 发送更新。指令终态和其它载荷包沿用各自游标。启动 POST 遇到 `ConnectTimeout` 时仅复用相同请求体重试一次。读超时仍按原 ID 查状态，重试也失败时进入现有对账流程。平台急停保留本地节点抢占记录，收到执行端确认后才将对应指令记为 `PREEMPTED`。

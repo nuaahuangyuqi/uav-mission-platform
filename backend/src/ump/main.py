@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,9 +9,12 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ump.api import events_api, missions_api, plugins_api, ws_stream
 from ump.core.clock import ClockProvider, MonotonicClock, SimClock
+from ump.core.config import load_system_config
 from ump.core.event_bus import EventBus
 from ump.core.logging_setup import configure_logging
 from ump.core.models import ExternalMap, FleetTransform, FrameConfig, WorldKB, parse_external_map
@@ -29,27 +31,25 @@ ROOT = Path(__file__).resolve().parents[3]
 MAX_RETAINED_RUNS = 50
 
 
-def env_csv(key: str, default: str) -> list[str]:
-    return list(dict.fromkeys(part.strip() for part in os.getenv(key, default).split(",") if part.strip()))
-
-
 class Platform:
     def __init__(self) -> None:
-        clock_mode = os.getenv("UMP_CLOCK_MODE", "sim")
-        self.clock: ClockProvider
-        if clock_mode == "sim":
-            self.clock = SimClock(extrapolate=True)
-        elif clock_mode == "realtime":
-            self.clock = MonotonicClock()
-        else:
-            raise ValueError("UMP_CLOCK_MODE 须为 sim 或 realtime")
-        self.clock_mode: Literal["sim", "realtime"] = clock_mode
-        self.world = WorldStore(self.clock)
-        self.bus = EventBus(self.clock)
+        self.config, self.config_path = load_system_config(root=ROOT)
+        settings = self.config.platform
+        configure_logging(settings.log_level)
+        self.clock_mode = settings.clock_mode
+        self.clock: ClockProvider = SimClock(extrapolate=True) if self.clock_mode == "sim" else MonotonicClock()
+        self.world = WorldStore(self.clock, heartbeat_timeout=self.config.world.heartbeat_timeout_sec)
+        self.bus = EventBus(self.clock, debounce_seconds=self.config.world.event_debounce_sec)
         self.registry = PluginRegistry()
-        self.registry.scan(os.getenv("UMP_PLUGINS_DIR", str(ROOT / "plugins")), strict=False)
+        self.registry.scan(
+            settings.plugins_dir if settings.plugins_dir is not None else ROOT / "plugins",
+            strict=False, http_timeout_resolver=self.config.resolve_http_planner_timeout,
+        )
         self.validator = Validator(self.registry)
-        self.experiments_dir = Path(os.getenv("UMP_EXPERIMENTS_DIR", str(ROOT / "experiments")))
+        self.experiments_dir = (
+            Path(settings.experiments_dir) if settings.experiments_dir is not None else ROOT / "experiments"
+        )
+        self.stop_wait_timeout_sec = self.config.scheduler.stop_wait_timeout_sec
         self.recorder = self.new_recorder()
         self.drones: dict[str, DronePlugin] = {}
         self.connections: dict[str, DroneConnection] = {}
@@ -58,7 +58,8 @@ class Platform:
         self.frame = FrameConfig()
         self.maps: dict[str, ExternalMap] = {}
         self.active_map_id: str | None = None
-        self.storage = PlatformStorage(os.getenv("UMP_DB_PATH", str(self.experiments_dir / "platform_state.db")))
+        db_path = settings.db_path if settings.db_path is not None else self.experiments_dir / "platform_state.db"
+        self.storage = PlatformStorage(db_path)
         for external_map, active, transform in self.storage.load_maps():
             self.maps[external_map.map_id] = external_map
             if active:
@@ -109,8 +110,8 @@ class Platform:
         if not drones and not replace:
             raise ValueError("必须指定至少一架无人机")
 
-        default_url = os.getenv("UMP_SIM_BASE_URL", "http://127.0.0.1:9200")
-        default_plugin = plugin_id or os.getenv("UMP_SIM_PLUGIN_ID", "sim_drone_adapter")
+        default_url = self.config.platform.sim_base_url
+        default_plugin = plugin_id or self.config.platform.sim_plugin_id
         requested: dict[str, DroneConnection] = {}
         for spec in drones:
             previous = self.connections.get(spec.drone_id)
@@ -147,12 +148,11 @@ class Platform:
             except (OSError, KeyError, ValueError, RuntimeError) as exc:
                 logger.warning("无人机 %s 自动重连失败：%s", drone_id, exc)
 
-    @staticmethod
-    def default_drone_ids() -> list[str]:
-        return env_csv("UMP_DEFAULT_DRONES", "uav_1,uav_2")
+    def default_drone_ids(self) -> list[str]:
+        return list(dict.fromkeys(self.config.platform.default_drones))
 
     def _load_maps(self) -> None:
-        directory = os.getenv("UMP_MAPS_DIR")
+        directory = self.config.platform.maps_dir
         if not directory or not Path(directory).is_dir():
             return
         persisted_ids = set(self.maps)
@@ -223,7 +223,10 @@ class Platform:
 
     async def prepare_run(self, frame: FrameConfig) -> None:
         kb = await self.world.snapshot()
-        world = WorldStore(self.clock, WorldKB(timestamp=kb.timestamp, elapsed_sec=0, drones=kb.drones))
+        world = WorldStore(
+            self.clock, WorldKB(timestamp=kb.timestamp, elapsed_sec=0, drones=kb.drones),
+            heartbeat_timeout=self.config.world.heartbeat_timeout_sec,
+        )
         await self._replace_connections(self.connections, frame, world, force=set())
 
     @staticmethod
@@ -242,7 +245,7 @@ class Platform:
     ) -> None:
         adapter_frame = self._adapter_frame(frame)
         previous_frame = self._connected_frame
-        staging = WorldStore(self.clock)
+        staging = WorldStore(self.clock, heartbeat_timeout=self.config.world.heartbeat_timeout_sec)
         pending: dict[str, DronePlugin] = {}
         aligned: list[DronePlugin] = []
         try:
@@ -321,7 +324,7 @@ class Platform:
             if self.running and self.active_run_id is not None:
                 run = self.runs[self.active_run_id]
                 await run.scheduler.stop("HOVER", source="shutdown")
-                done, _ = await asyncio.wait([run.task], timeout=6.0)
+                done, _ = await asyncio.wait([run.task], timeout=self.stop_wait_timeout_sec)
                 if not done:
                     run.task.cancel()
                     await asyncio.wait([run.task])
@@ -334,11 +337,10 @@ class Platform:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    configure_logging()
     platform = Platform()
     app.state.platform = platform
     try:
-        if os.getenv("UMP_AUTO_CONNECT_SIM", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        if platform.config.platform.auto_connect_sim:
             try:
                 await platform.auto_connect_drones()
             except (OSError, KeyError, ValueError, RuntimeError) as exc:
@@ -348,11 +350,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await platform.close()
 
 
+class _PlatformCors:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or "origin" not in Headers(scope=scope):
+            await self.app(scope, receive, send)
+            return
+        # CORS 与组件共用启动时加载的配置，避免模块导入时提前读取环境变量。
+        cors = CORSMiddleware(
+            self.app, allow_origins=scope["app"].state.platform.config.platform.cors_origins,
+            allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+        )
+        await cors(scope, receive, send)
+
+
 app = FastAPI(title="UMP", version="1.2.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=env_csv("UMP_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"),
-    allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
-)
+app.add_middleware(_PlatformCors)
 for router in (plugins_api.router, missions_api.router, events_api.router, ws_stream.router):
     app.include_router(router)

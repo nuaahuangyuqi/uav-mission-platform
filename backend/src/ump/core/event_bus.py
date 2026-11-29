@@ -1,4 +1,5 @@
 import asyncio
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -12,8 +13,11 @@ IMMEDIATE_EVENTS = {
 
 
 class EventBus:
-    def __init__(self, clock: ClockProvider) -> None:
+    def __init__(self, clock: ClockProvider, *, debounce_seconds: float = DEBOUNCE_SECONDS) -> None:
+        if not math.isfinite(debounce_seconds) or debounce_seconds < 0:
+            raise ValueError("debounce_seconds 须为非负有限数")
         self._clock = clock
+        self._debounce_seconds = debounce_seconds
         self._subscriptions: set[asyncio.Queue[SystemEvent]] = set()
         self._last_published: dict[tuple[str, EventType, str | None], float] = {}
 
@@ -31,7 +35,7 @@ class EventBus:
         if event.event_type not in IMMEDIATE_EVENTS and event.severity != "CRITICAL":
             key = (event.source, event.event_type, event.dedup_key)
             previous = self._last_published.get(key)
-            if previous is not None and now - previous < DEBOUNCE_SECONDS:
+            if previous is not None and now - previous < self._debounce_seconds:
                 return False
             self._last_published[key] = now
         for queue in self._subscriptions:

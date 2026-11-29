@@ -5,6 +5,7 @@ from heapq import heappop, heappush
 from itertools import product
 from math import ceil, dist, floor
 
+from shapely import prepare
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
@@ -123,6 +124,12 @@ def flight_space(
     no_fly_zones: list[list[XY]],
     clearance: float,
 ) -> FlightSpace:
-    blocked = [polygon_for(zone) for zone in no_fly_zones]
-    blocked.extend(polygon_for(polygon) for polygon, height in obstacles if height is None or height + 0.4 >= altitude)
-    return FlightSpace(polygon_for(geofence) if geofence else None, unary_union(blocked).buffer(clearance))
+    zones = [polygon_for(zone) for zone in no_fly_zones]
+    zones.extend(polygon_for(polygon) for polygon, height in obstacles if height is None or height + 0.4 >= altitude)
+    fence = polygon_for(geofence) if geofence else None
+    blocked = unary_union(zones).buffer(clearance)
+    if fence is not None:
+        prepare(fence)
+    if not blocked.is_empty:
+        prepare(blocked)
+    return FlightSpace(fence, blocked)

@@ -1,0 +1,36 @@
+# UMP 平台运行配置。启动器、仿真场景及服务端口在 launch.yaml 中设置。
+platform:
+  clock_mode: sim
+  log_level: INFO
+  auto_connect_sim: true
+  sim_base_url: http://127.0.0.1:9200
+  sim_plugin_id: sim_drone_adapter
+  default_drones: [uav_1, uav_2]
+  plugins_dir: null       # 默认使用仓库的 plugins/
+  experiments_dir: null   # 默认使用仓库的 experiments/
+  db_path: null           # 默认在实验目录创建 platform_state.db，临时运行可用 ":memory:"
+  maps_dir: null          # 可选的外部地图目录
+  cors_origins: [http://localhost:5173, http://127.0.0.1:5173]
+
+scheduler:
+  plan_timeout_sec: 15.0        # 初始规划预算，按真实秒计
+  replan_timeout_sec: 5.0       # 每次运行期重规划的预算，按真实秒计
+  replan_failure_policy: abort   # reject 会保留当前有效计划
+  tick_interval_sec: 0.2        # 调度巡检间隔，按逻辑秒计
+  cancel_timeout_sec: 3.0       # 适配器刹停确认预算，按真实秒计
+  stop_wait_timeout_sec: 6.0    # 关停时等待任务收尾，按真实秒计
+  planner_timeouts: {}
+  # 重型规划器示例。用下面的映射替换 planner_timeouts: {}，
+  # 并按需将本节的 replan_failure_policy 改为 reject。
+  # planner_timeouts:
+  #   my_heavy_planner:
+  #     plan_timeout_sec: 60.0
+  #     replan_timeout_sec: 15.0
+  #     http_timeout_sec: 65.0
+
+world:
+  heartbeat_timeout_sec: 3.0  # 超过此逻辑秒数未收遥测则判离线
+  event_debounce_sec: 1.0     # 同类事件去重窗口，按逻辑秒计，0 关闭
+
+plugins:
+  http_planner_default_timeout_sec: null  # 未配置插件覆盖时沿用 plugin.yaml 的 timeout_sec

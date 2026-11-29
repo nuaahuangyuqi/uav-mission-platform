@@ -1,6 +1,7 @@
 import inspect
 import logging
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module, invalidate_caches
@@ -78,7 +79,10 @@ class PluginRegistry:
             self._skills[plugin.skill_name] = plugin
         return entry
 
-    def scan(self, root: str | Path, *, strict: bool = True) -> list[PluginRegistration]:
+    def scan(
+        self, root: str | Path, *, strict: bool = True,
+        http_timeout_resolver: Callable[[str, float], float] | None = None,
+    ) -> list[PluginRegistration]:
         entries = []
         invalidate_caches()
         for path in sorted(Path(root).resolve().rglob("plugin.yaml")):
@@ -88,7 +92,7 @@ class PluginRegistry:
                 if isinstance(data, dict) and isinstance(data.get("id"), str):
                     plugin_id = data["id"]
                 manifest = PluginManifest.model_validate(data)
-                entries.append(self.register(manifest, self._load_plugin(path, manifest)))
+                entries.append(self.register(manifest, self._load_plugin(path, manifest, http_timeout_resolver)))
             except Exception as exc:
                 # 导入和构造会执行插件代码，宽捕获只隔离当前清单并公开错误。
                 if strict:
@@ -99,7 +103,9 @@ class PluginRegistry:
         return entries
 
     @staticmethod
-    def _load_plugin(path: Path, manifest: PluginManifest) -> Plugin:
+    def _load_plugin(
+        path: Path, manifest: PluginManifest, http_timeout_resolver: Callable[[str, float], float] | None = None,
+    ) -> Plugin:
         if manifest.runtime == "http":
             if manifest.category != "planner":
                 raise ValueError("仅 planner 类别支持 HTTP 运行时")
@@ -107,7 +113,10 @@ class PluginRegistry:
                 raise ValueError("HTTP 规划器必须提供 endpoint")
             from ump.core.http_planner import HttpPlannerProxy
 
-            return HttpPlannerProxy(manifest.endpoint, manifest.timeout_sec)
+            timeout = manifest.timeout_sec
+            if http_timeout_resolver is not None:
+                timeout = http_timeout_resolver(manifest.id, timeout)
+            return HttpPlannerProxy(manifest.endpoint, timeout)
 
         module_name, sep, class_name = manifest.entry_point.partition(":")
         if not sep or not all(part.isidentifier() for part in module_name.split(".")) or not class_name.isidentifier():

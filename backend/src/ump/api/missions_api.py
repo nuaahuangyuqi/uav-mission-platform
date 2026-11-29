@@ -204,10 +204,14 @@ async def start_mission(request: Request, body: MissionRequest) -> dict[str, str
         except OSError as exc:
             raise HTTPException(503, str(exc)) from exc
         run_id = uuid4().hex
+        options = platform.config.scheduler
+        plan_timeout, replan_timeout = platform.config.resolve_planner_timeouts(body.planner_plugin_id)
         scheduler = PlanScheduler(
             platform.clock, platform.world, platform.bus, platform.validator, platform.drones,
             recorder=platform.recorder if not platform.runs else platform.new_recorder(),
             monitors=compiled.monitors, task_plugin=compiled.task_plugin,
+            plan_timeout=plan_timeout, replan_timeout=replan_timeout, cancel_timeout=options.cancel_timeout_sec,
+            replan_failure_policy=options.replan_failure_policy, tick_interval=options.tick_interval_sec,
         )
         started_at = platform.clock.now()
         task = asyncio.create_task(

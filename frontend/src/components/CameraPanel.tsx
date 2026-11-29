@@ -9,8 +9,9 @@ import Icon from './Icon';
 const FRAME_INTERVAL_MS = 1000 / 8;
 const INFO_INTERVAL_MS = 1000;
 
-export default function CameraPanel({ drones, selection, setSelection, panel, safeTop, onChange, onRaise }: {
+export default function CameraPanel({ drones, reviewing, replayMode, selection, setSelection, panel, safeTop, onChange, onRaise }: {
   drones: Drone[]; panel: PanelState; safeTop: number;
+  reviewing: boolean; replayMode: boolean;
   selection: string; setSelection: (id: string) => void;
   onChange: (values: Partial<PanelState>) => void; onRaise: () => void;
 }) {
@@ -26,7 +27,7 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
   const source = JSON.stringify([droneId, kind]);
 
   useEffect(() => {
-    if (!visible || !droneId || (!live && capturedSource.current === source)) return;
+    if (replayMode || !visible || !droneId || (!live && capturedSource.current === source)) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
@@ -79,7 +80,7 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
     }
     start();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [visible, droneId, kind, live, source]);
+  }, [replayMode, visible, droneId, kind, live, source]);
 
   useEffect(() => {
     const url = frame?.url;
@@ -88,8 +89,9 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
 
   const current = frame?.source === source ? frame : undefined;
   const info = current?.url && cameraInfo?.droneId === droneId ? cameraInfo?.value : undefined;
-  return <FloatingPanel title="机载相机预览" icon={<Icon name="camera" />} dock="camera"
+  return <FloatingPanel title={reviewing && !replayMode ? '机载相机预览 · 实时画面' : '机载相机预览'} icon={<Icon name="camera" />} dock="camera"
     panel={panel} safeTop={safeTop} onChange={onChange} onRaise={onRaise}>
+    {replayMode ? <p className="panel-empty">离线回放不含实时相机流</p> : <>
     <div className="camera-panel-controls">
       <label>无人机<select value={droneId ?? ''} disabled={!available.length} onChange={event => setSelection(event.target.value)}>
         {!available.length && <option value="">暂无在线无人机</option>}
@@ -110,5 +112,6 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
       <div><dt>下倾角</dt><dd>{info.pitch_deg.toFixed(1)}°</dd></div>
       <div><dt>帧时间戳</dt><dd>{info.timestamp.toFixed(2)} s</dd></div>
     </dl>}
+    </>}
   </FloatingPanel>;
 }

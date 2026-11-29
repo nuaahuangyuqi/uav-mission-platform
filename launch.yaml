@@ -138,6 +138,7 @@ simulator:
 # 3. 后端服务配置（FastAPI / Uvicorn）
 # ------------------------------------------------------------
 backend:
+  config_file: ump.yaml              # 平台配置，路径相对仓库根目录
   host: 127.0.0.1
   port: 8000                         # 若修改端口，请同步更新 frontend/vite.config.mts 中的代理地址
   startup_timeout_sec: 15

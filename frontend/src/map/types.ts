@@ -14,6 +14,7 @@ export type CameraInfo = { height: number; headingDeg: number; pitchDeg: number;
 export type MapSceneSnapshot = {
   frame: Frame; obstacles: Obstacle[]; items: SpatialTaskItem[]; dynamicNfz: XY[][];
   drones: Drone[]; targets: Target[]; plan: PlanGraph | null; tracks: Record<string, PointENU[]>;
+  instantPose?: boolean;
   coverage?: World['blackboard'];
   layers: Layers; selection: EntitySelection; theme: 'dark' | 'light'; tool: DrawTool;
   followDroneId: string | null;

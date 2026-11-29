@@ -2,12 +2,13 @@ import importlib
 import json
 import sys
 import time
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from ump.algorithms.fov_search import CameraScanConfig, Waypoint
+from ump.algorithms.fov_search import CameraScanConfig, SearchParams, Waypoint, route_length, search_space, sweep_route
 from ump.algorithms.routing import flight_space
 from ump.core.models import (
     DiscoveredTarget, DroneState, FrameConfig, PointENU, SystemEvent, WorldKB,
@@ -102,12 +103,42 @@ def test_m17_heterogeneous_plan_validation_and_static_relooks() -> None:
     graph_check = validator.validate_graph(graph, mission.frame, kb, mission=mission)
     assert graph_check.ok, graph_check.issues
 
-    # 4 架搜索机各分得 1 个独立搜索子区且含遮挡补看节点，2 架投送机初始留守地面待命。
+    # 按几何代价选线后，四机联合视野在该预设只需补看一次。
     search_nodes = [n for n in graph.nodes.values() if n.skill_name == "FOV_SEARCH_AREA"]
     relook_nodes = [n for n in graph.nodes.values() if n.item_id and n.item_id.startswith("relook_init:")]
     assert {n.drone_id for n in search_nodes} == {"scout_1", "scout_2", "scout_3", "scout_4"}
-    assert len(relook_nodes) >= 1
+    assert len(relook_nodes) == 1
     assert not any(n.drone_id in {"carrier_1", "carrier_2"} for n in graph.nodes.values())
+
+
+def test_m21_l1_shortens_four_scout_scan_by_at_least_30_percent() -> None:
+    registry, validator, _, planner, planner_cfg, mission, kb, _ = _setup_mission()
+    graph = planner.plan(mission, kb, planner_cfg.model_copy(update={"max_static_relook_per_drone": 0}))
+    check = validator.validate_graph(graph, mission.frame, kb, mission=mission)
+    assert check.ok, check.issues
+
+    scans = [node for node in graph.nodes.values() if node.skill_name == "FOV_SEARCH_AREA"]
+    assert len(scans) == 4
+    old_m = new_m = 0.0
+    skill = registry.get_skill("FOV_SEARCH_AREA")
+    for node in scans:
+        options = SearchParams.model_validate(node.skill_params)
+        assert options.swath_mode == "center" and options.trim_end_distance > 0
+        old = options.model_copy(update={
+            "swath_mode": "near", "trim_end_distance": 0.0, "sweep_axis": "x",
+            "reverse_rows": False, "reverse_first_row": False,
+        })
+        space = search_space(options)
+        route = sweep_route(options, space)
+        assert all(space.allows(a.xy, b.xy) for a, b in pairwise(route))
+        entry = graph.nodes[node.depends_on[0]].skill_params
+        assert (entry["x"], entry["y"], entry["z"]) == (*route[0].xy, options.altitude)
+        steps = skill.compile_fallback(node.skill_params, kb.drones[node.drone_id])
+        progress = skill.build_progress_delta(node.item_id, 3, len(steps), steps[:3]).upsert_partial_progress[node.item_id]
+        assert skill.compile_fallback(node.skill_params, kb.drones[node.drone_id], progress) == steps[3:]
+        old_m += route_length(sweep_route(old, space))
+        new_m += route_length(route)
+    assert new_m <= 0.7 * old_m, f"{old_m=:.1f}, {new_m=:.1f}"
 
 
 def test_m17_occlusion_detection_and_nbv_relook_viewpoint() -> None:
@@ -127,6 +158,12 @@ def test_m17_occlusion_detection_and_nbv_relook_viewpoint() -> None:
     occluded = visibility.find_static_occluded_cells(polygon, route, 3.5, camera, obstacles, grid_step_m=1.5)
     assert occluded.size > 0
     assert np.any(occluded[:, 1] > 1.5)
+    north_route = [Waypoint((-8.0, 3.0), 0.0), Waypoint((8.0, 3.0), 0.0)]
+    joint = visibility.find_joint_static_occluded_cells(
+        [polygon, polygon], [route, north_route], 3.5, camera, obstacles, grid_step_m=1.5,
+    )
+    assert set(map(tuple, joint)) < set(map(tuple, occluded))
+    assert len(joint) == len(set(map(tuple, joint)))
 
     space = flight_space(3.5, geofence, obstacles, [], 0.8)
     viewpoints = visibility.plan_relook_viewpoints(
@@ -175,7 +212,31 @@ def test_m17_cross_drone_confirm_delivery_dag_and_anti_conflict() -> None:
     assert confirm1.drone_id in {"scout_1", "scout_2", "scout_3", "scout_4"}
     assert drop1.drone_id == "carrier_1"
     carrier1_takeoff = next(n for n in graph.nodes.values() if n.drone_id == "carrier_1" and n.skill_name == "TAKEOFF")
-    assert confirm1.node_id in carrier1_takeoff.depends_on
+    assert not carrier1_takeoff.depends_on
+    assert confirm1.node_id in drop1.depends_on
+    standby1 = next(graph.nodes[dep] for dep in drop1.depends_on if dep != confirm1.node_id)
+    assert standby1.skill_name == "GOTO"
+    assert (standby1.skill_params["x"], standby1.skill_params["y"]) == (t1.pose.x, t1.pose.y)
+    assert standby1.skill_params["z"] >= confirm1.skill_params["point"]["z"] + 2.0
+
+    # 投送机故障时，备用机也可立即起飞，沿用原查证屏障。
+    carrier_fault = kb.model_copy(deep=True)
+    carrier_fault.drones["carrier_1"].status = "OFFLINE"
+    carrier_event = SystemEvent(
+        event_id="ev_carrier_off", event_type="DRONE_OFFLINE", source="carrier_1", timestamp=10.5,
+        severity="CRITICAL", trigger_replan=True, payload={"drone_id": "carrier_1"},
+    )
+    carrier_patch = planner.replan(mission, carrier_fault, carrier_event, graph, planner_cfg)
+    assert carrier_patch is not None
+    replacement, _ = patch_candidate(graph, carrier_patch, [])
+    replacement_check = validator.validate_graph(replacement, mission.frame, carrier_fault, mission=mission)
+    assert replacement_check.ok, replacement_check.issues
+    replacement_drop = next(node for node in replacement.nodes.values() if node.item_id == "drop:t_nw")
+    assert replacement_drop.drone_id == "carrier_2"
+    assert confirm1.node_id in replacement_drop.depends_on
+    assert not next(
+        node for node in replacement.nodes.values() if node.drone_id == "carrier_2" and node.skill_name == "TAKEOFF"
+    ).depends_on
 
     # 2) 同一投放区 1.2m 内的重复检测 -> 防冲突锁直接忽略，不派第二架投送机。
     t1_dup = DiscoveredTarget(
@@ -209,7 +270,8 @@ def test_m17_cross_drone_confirm_delivery_dag_and_anti_conflict() -> None:
     drop2 = next(n for n in graph.nodes.values() if n.item_id == "drop:t_ne")
     assert drop2.drone_id == "carrier_2"
     carrier2_takeoff = next(n for n in graph.nodes.values() if n.drone_id == "carrier_2" and n.skill_name == "TAKEOFF")
-    assert confirm2.node_id in carrier2_takeoff.depends_on
+    assert not carrier2_takeoff.depends_on
+    assert confirm2.node_id in drop2.depends_on
 
     # 4) 两架投送机均已占用时，第三个目标不会冲突抢占。
     t3 = DiscoveredTarget(
@@ -238,8 +300,9 @@ def test_m17_cross_drone_confirm_delivery_dag_and_anti_conflict() -> None:
         n for n in graph.nodes.values() if n.item_id == "confirm:t_nw" and n.status in {"PENDING", "READY"}
     )
     assert reassigned_confirm.drone_id != confirm1.drone_id
-    updated_takeoff = next(n for n in graph.nodes.values() if n.drone_id == "carrier_1" and n.skill_name == "TAKEOFF")
-    assert reassigned_confirm.node_id in updated_takeoff.depends_on
+    updated_drop = graph.nodes[drop1.node_id]
+    assert reassigned_confirm.node_id in updated_drop.depends_on
+    assert confirm1.node_id not in updated_drop.depends_on
 
 
 @pytest.mark.asyncio
@@ -263,9 +326,13 @@ async def test_m17_runtime_coverage_gap_trigger_and_relook_plan() -> None:
         "coverage_gap_threshold": 0.94, "max_coverage_gap_rounds": 2,
     })
     delta, events = await monitor_reg.plugin.on_world_tick(kb, mon_cfg)
+    assert delta is None and events == []
+    kb.completed_items.update(f"search_area__part_{part}" for part in range(2, 5))
+    delta, events = await monitor_reg.plugin.on_world_tick(kb, mon_cfg)
     assert len(events) == 1
     assert events[0].event_type == "OPERATOR_INJECT"
     assert events[0].payload["kind"] == "coverage_gap"
+    assert events[0].payload["round"] == 1
     assert delta is not None
 
     # 应用边沿标记后再次 tick 不应重复刷屏。

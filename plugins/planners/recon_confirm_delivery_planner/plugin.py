@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import atan2, hypot
+from math import hypot
 from typing import Any
 from uuid import uuid4
 
@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.optimize import linear_sum_assignment
 
 from ump.algorithms.fov_search import (
-    CameraScanConfig, SearchParams, goto_params, obstacle_shapes, search_space, sweep_route, transit_waypoints,
+    CameraScanConfig, SearchParams, Waypoint, efficient_search_route, efficient_transit, goto_params,
+    obstacle_shapes, route_length, search_space, sweep_route,
 )
 from ump.algorithms.routing import XY, FlightSpace, flight_space
 from ump.core.models import (
@@ -18,7 +19,7 @@ from ump.interfaces import PlannerPlugin
 
 from .partition import assign_scouts_to_polygons, partition_net_areas, safe_hover_altitude
 from .visibility import (
-    RelookViewpoint, find_runtime_uncovered_cells, find_static_occluded_cells, plan_relook_viewpoints,
+    RelookViewpoint, find_joint_static_occluded_cells, find_runtime_uncovered_cells, plan_relook_viewpoints,
 )
 
 ACTIVE = {"PENDING", "READY", "RUNNING"}
@@ -137,6 +138,12 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
             raise ValueError("缺少具备投送能力的物资投送无人机")
 
         assignments: dict[str, list[PlanNode]] = {drone.drone_id: [] for drone in ready}
+        precomputed_routes: dict[str, list[Waypoint]] = {}
+
+        def assign_search(scout: DroneState, item_id: str, polygon: list[XY], altitude: float) -> None:
+            node, route = _search_node(scout, item_id, polygon, altitude, ctx)
+            assignments[scout.drone_id].append(node)
+            precomputed_routes[node.node_id] = route
 
         if len(area_items) == 1 and len(scouts) >= 2:
             # 单一大搜索区按净空面积智能切分给多架搜索机，并做匈牙利最优指派避免交叉。
@@ -146,30 +153,21 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
             sub_polys = partition_net_areas(vertices, len(scouts), ctx.shapes, altitude)
             if len(sub_polys) == len(scouts):
                 for idx, (scout, poly) in enumerate(assign_scouts_to_polygons(scouts, sub_polys), 1):
-                    part_id = f"{item.item_id}__part_{idx}"
-                    assignments[scout.drone_id].extend(
-                        _search_with_static_relooks(scout.drone_id, part_id, poly, altitude, ctx)
-                    )
+                    assign_search(scout, f"{item.item_id}__part_{idx}", poly, altitude)
             else:
-                assignments[scouts[0].drone_id].extend(
-                    _search_with_static_relooks(scouts[0].drone_id, item.item_id, vertices, altitude, ctx)
-                )
+                assign_search(scouts[0], item.item_id, vertices, altitude)
         elif area_items:
             if len(area_items) == len(scouts):
                 polys = [[(pt.x, pt.y) for pt in item.geometry] for item in area_items]
                 poly_to_item = {tuple(polys[i]): area_items[i] for i in range(len(area_items))}
                 for scout, poly in assign_scouts_to_polygons(scouts, polys):
                     item = poly_to_item[tuple(poly)]
-                    assignments[scout.drone_id].extend(
-                        _search_with_static_relooks(scout.drone_id, item.item_id, poly, item.geometry[0].z, ctx)
-                    )
+                    assign_search(scout, item.item_id, poly, item.geometry[0].z)
             else:
                 for item in area_items:
                     scout = min(scouts, key=lambda d: len(assignments[d.drone_id]))
                     poly = [(pt.x, pt.y) for pt in item.geometry]
-                    assignments[scout.drone_id].extend(
-                        _search_with_static_relooks(scout.drone_id, item.item_id, poly, item.geometry[0].z, ctx)
-                    )
+                    assign_search(scout, item.item_id, poly, item.geometry[0].z)
 
         if point_items:
             # 若存在人工显式指定的投放点，直接按最小距离指派给投送机。
@@ -187,11 +185,18 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
                 )
 
         # 专职投送机在未发现目标前保持外围停机坪待命，只为已分配任务的无人机生成执行链。
-        nodes = [
-            node for drone in ready if assignments[drone.drone_id]
-            for node in _build_chain(drone, assignments[drone.drone_id], ctx, _home(drone))
-        ]
-        return PlanGraph(plan_id=uuid4().hex, nodes={node.node_id: node for node in nodes})
+        chains = {
+            drone.drone_id: _build_chain(
+                drone, assignments[drone.drone_id], ctx, _home(drone), precomputed_routes=precomputed_routes,
+            )
+            for drone in ready if assignments[drone.drone_id]
+        }
+        if area_items and ctx.options.max_static_relook_per_drone:
+            _add_joint_static_relooks(scouts, area_items, assignments, chains, ctx, precomputed_routes)
+        return PlanGraph(
+            plan_id=uuid4().hex,
+            nodes={node.node_id: node for chain in chains.values() for node in chain},
+        )
 
     def replan(
         self,
@@ -267,7 +272,7 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
                 continue
             pending_targets.append(target)
 
-        # 用真实 A* 绕障航程构建投送机↔目标代价矩阵，匈牙利算法求解全局最优无冲突派单。
+        # 用安全转场的等效航程为投送机和目标做最优指派。
         cost = np.zeros((len(free_carriers), len(pending_targets)), dtype=float)
         for ci, carrier in enumerate(free_carriers):
             for ti, target in enumerate(pending_targets):
@@ -284,10 +289,13 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
         }
         scouts_with_confirm = {node.drone_id for node in active_confirms_by_target.values()}
         touched_scouts: set[str] = set()
+        dispatched_carriers: set[str] = set()
         modified = False
 
         for ci, ti in zip(row_ind, col_ind):
             carrier = free_carriers[int(ci)]
+            if carrier.drone_id in touched_scouts | scouts_with_confirm:
+                continue
             target = pending_targets[int(ti)]
             target_xy = (target.pose.x, target.pose.y)
             try:
@@ -298,47 +306,44 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
             except ValueError:
                 continue
 
-            # 阶段二（Confirm）：若目标尚未确认，调度就近空闲搜索机抵近查证并建立跨机先序依赖。
-            confirm_dep_id: str | None = None
-            already_confirmed = target.confirmed or f"confirm:{target.target_id}" in ctx.kb.completed_items
-            if not already_confirmed:
-                existing_confirm = active_confirms_by_target.get(target.target_id)
-                if existing_confirm is not None:
-                    confirm_dep_id = existing_confirm.node_id
-                elif scouts:
-                    discoverer = target.discovered_by or event.payload.get("drone_id")
-                    cand_scouts = sorted(
-                        scouts,
-                        key=lambda s: (
-                            1 if s.drone_id in touched_scouts else 0,
-                            1 if s.drone_id in scouts_with_confirm else 0,
-                            0 if s.drone_id == discoverer else 1,
-                            hypot(s.pose.x - target_xy[0], s.pose.y - target_xy[1]),
-                        ),
-                    )
-                    for scout in cand_scouts:
-                        if scout.drone_id in touched_scouts:
-                            continue
-                        confirm_node = _build_confirm_node(scout.drone_id, target.target_id, target_xy, ctx)
-                        if confirm_node is None:
-                            continue
-                        if _splice_scout_confirm(patch, active_graph, scout, confirm_node, ctx):
-                            confirm_dep_id = confirm_node.node_id
-                            touched_scouts.add(scout.drone_id)
-                            scouts_with_confirm.add(scout.drone_id)
-                            break
-
-            # 阶段三（Act）：为选中的投送机生成绕障投放链，首节点强依赖侦察查证完成。
             drop_point = PointENU(x=target_xy[0], y=target_xy[1], z=drop_z)
             drop_node = _drop_node(carrier.drone_id, f"drop:{target.target_id}", drop_point, ctx.options)
-            try:
-                carrier_chain = _build_chain(carrier, [drop_node], ctx, _home(carrier, active_graph))
-            except ValueError:
-                continue
-            if confirm_dep_id is not None:
-                carrier_chain[0].depends_on = [*carrier_chain[0].depends_on, confirm_dep_id]
+            already_confirmed = target.confirmed or f"confirm:{target.target_id}" in ctx.kb.completed_items
+            existing_confirm = active_confirms_by_target.get(target.target_id)
+            if already_confirmed or existing_confirm is not None:
+                confirms = [existing_confirm] if existing_confirm is not None and not already_confirmed else []
+                try:
+                    carrier_chain = _carrier_delivery_chain(carrier, drop_node, confirms, ctx, active_graph)
+                except ValueError:
+                    continue
+            else:
+                discoverer = target.discovered_by or event.payload.get("drone_id")
+                available_scouts = [
+                    scout for scout in scouts if scout.drone_id != carrier.drone_id
+                    and scout.drone_id not in (touched_scouts | busy_carriers | dispatched_carriers)
+                ]
+                available_scouts.sort(key=lambda s: (
+                    s.drone_id in scouts_with_confirm, s.drone_id != discoverer,
+                    hypot(s.pose.x - target_xy[0], s.pose.y - target_xy[1]),
+                ))
+                for scout in available_scouts:
+                    confirm_node = _build_confirm_node(scout.drone_id, target.target_id, target_xy, ctx)
+                    if confirm_node is None:
+                        continue
+                    try:
+                        carrier_chain = _carrier_delivery_chain(carrier, drop_node, [confirm_node], ctx, active_graph)
+                    except ValueError:
+                        continue
+                    # 两条接入链均可行后才提交，避免投送机无法抵达却抢占搜索。
+                    if _splice_scout_confirm(patch, active_graph, scout, confirm_node, ctx):
+                        touched_scouts.add(scout.drone_id)
+                        scouts_with_confirm.add(scout.drone_id)
+                        break
+                else:
+                    continue
             carrier_affected = _affected(active_graph, carrier.drone_id)
             _replace(patch, carrier.drone_id, carrier_affected, carrier_chain)
+            dispatched_carriers.add(carrier.drone_id)
             modified = True
 
         return patch if modified else None
@@ -499,20 +504,22 @@ class ReconConfirmDeliveryPlanner(PlannerPlugin):
             } | set(ctx.kb.blackboard.get("cargo_drops", {}).keys())
             free_carriers = [c for c in carriers if c.drone_id not in busy_carriers]
             for task, carrier in zip(drop_tasks, free_carriers):
-                # 保留原投送链头节点的跨机查证依赖（若对应查证节点仍在推进）。
-                old_chain_deps = [
-                    dep for node in affected for dep in node.depends_on
+                # 兼容旧图链头上的查证依赖，移交后仍只约束投送动作。
+                old_chain_deps = dict.fromkeys(
+                    dep for node in affected if node.skill_name != DROP_SKILL or node.node_id == task.node_id
+                    for dep in node.depends_on
                     if dep in active_graph.nodes
                     and active_graph.nodes[dep].drone_id != source
                     and active_graph.nodes[dep].status in ACTIVE
-                ]
+                    and (active_graph.nodes[dep].item_id or "").startswith("confirm:")
+                )
                 cloned = _node(carrier.drone_id, DROP_SKILL, dict(task.skill_params), task.item_id)
                 try:
-                    chain = _build_chain(carrier, [cloned], ctx, _home(carrier, active_graph))
+                    chain = _carrier_delivery_chain(
+                        carrier, cloned, [active_graph.nodes[dep] for dep in old_chain_deps], ctx, active_graph,
+                    )
                 except ValueError:
                     continue
-                if old_chain_deps:
-                    chain[0].depends_on = list(dict.fromkeys([*chain[0].depends_on, *old_chain_deps]))
                 _replace(patch, carrier.drone_id, _affected(active_graph, carrier.drone_id), chain)
 
         return patch
@@ -538,47 +545,103 @@ def _split_roles(drones: list[DroneState]) -> tuple[list[DroneState], list[Drone
     return scouts, carriers
 
 
-def _search_with_static_relooks(
-    drone_id: str, item_id: str, polygon: list[XY], altitude: float, ctx: _PlanningContext,
-) -> list[PlanNode]:
-    search_node = _search_node(drone_id, item_id, polygon, altitude, ctx)
-    tasks: list[PlanNode] = [search_node]
-    if ctx.options.max_static_relook_per_drone <= 0 or not ctx.shapes:
-        return tasks
+def _add_joint_static_relooks(
+    scouts: list[DroneState],
+    areas: list[SpatialTaskItem],
+    assignments: dict[str, list[PlanNode]],
+    chains: dict[str, list[PlanNode]],
+    ctx: _PlanningContext,
+    precomputed_routes: dict[str, list[Waypoint]],
+) -> None:
+    routes: dict[str, list[Waypoint]] = {}
+    heights: dict[str, list[float]] = {}
+    last_scan: dict[str, int] = {}
+    for scout in scouts:
+        drone_id = scout.drone_id
+        chain = chains.get(drone_id, [])
+        scan_indices = [index for index, node in enumerate(chain) if node.skill_name == SEARCH_SKILL]
+        if not scan_indices:
+            continue
+        last_scan[drone_id] = scan_indices[-1]
+        routes[drone_id], heights[drone_id] = _initial_scan_route(
+            scout, chain[:scan_indices[-1] + 1], precomputed_routes,
+        )
+    if not routes:
+        return
 
-    params = SearchParams.model_validate(search_node.skill_params)
-    try:
-        route = sweep_route(params, search_space(params))
-    except ValueError:
-        return tasks
-
-    # 预规划 3D 遮挡仿真：找出扫描航线经过但被障碍物挡住的地面盲区，并计算无遮挡调姿补看点。
-    occluded = find_static_occluded_cells(
-        polygon, route, altitude, ctx.options, ctx.shapes, grid_step_m=ctx.options.visibility_grid_step_m,
+    altitude = min(area.geometry[0].z for area in areas)
+    occluded = find_joint_static_occluded_cells(
+        [[(point.x, point.y) for point in area.geometry] for area in areas],
+        list(routes.values()), altitude, ctx.options, ctx.shapes,
+        grid_step_m=ctx.options.visibility_grid_step_m, route_altitudes=list(heights.values()),
     )
-    if occluded.size == 0:
-        return tasks
     viewpoints = plan_relook_viewpoints(
         occluded,
         altitude,
         ctx.options,
         ctx.shapes,
         ctx.space(altitude),
-        start_xy=route[-1].xy,
         grid_step_m=ctx.options.visibility_grid_step_m,
         min_cluster_cells=2,
-        max_viewpoints=ctx.options.max_static_relook_per_drone,
+        max_viewpoints=len(scouts) * ctx.options.max_static_relook_per_drone,
         max_alt=ctx.mission.frame.max_alt,
         space_at_alt=ctx.space,
     )
-    for idx, vp in enumerate(viewpoints, 1):
-        tasks.append(_relook_node(drone_id, f"relook_init:{item_id}:{idx}", vp, ctx.options))
-    return tasks
+    grouped: dict[str, list[RelookViewpoint]] = {drone_id: [] for drone_id in routes}
+    for vp in viewpoints:
+        drone_id = min(routes, key=lambda key: (
+            len(assignments[key]) + len(grouped[key]),
+            hypot(routes[key][-1].xy[0] - vp.x, routes[key][-1].xy[1] - vp.y),
+        ))
+        grouped[drone_id].append(vp)
+
+    for scout in scouts:
+        drone_id = scout.drone_id
+        pending = grouped.get(drone_id)
+        if not pending:
+            continue
+        chain = chains[drone_id]
+        anchor = chain[last_scan[drone_id]]
+        x, y = routes[drone_id][-1].xy
+        start = PointENU(x=x, y=y, z=heights[drone_id][-1], yaw=routes[drone_id][-1].yaw)
+        tasks: list[PlanNode] = []
+        # 分配完成后，各机从自己的扫描终点按最近邻访问补看点。
+        while pending:
+            index = min(range(len(pending)), key=lambda idx: hypot(pending[idx].x - x, pending[idx].y - y))
+            vp = pending.pop(index)
+            tasks.append(_relook_node(drone_id, f"relook_init:{anchor.item_id}:{len(tasks) + 1}", vp, ctx.options))
+            x, y = vp.x, vp.y
+        remaining = [task for task in assignments[drone_id] if task.skill_name == DROP_SKILL]
+        airborne = scout.model_copy(update={"status": "HOVERING", "pose": start})
+        suffix = _build_chain(airborne, [*tasks, *remaining], ctx, _home(scout))
+        suffix[0].depends_on = [anchor.node_id]
+        chains[drone_id] = [*chain[:last_scan[drone_id] + 1], *suffix]
+
+
+def _initial_scan_route(
+    scout: DroneState, chain: list[PlanNode], precomputed_routes: dict[str, list[Waypoint]],
+) -> tuple[list[Waypoint], list[float]]:
+    position = (scout.pose.x, scout.pose.y)
+    route = [Waypoint(position, scout.pose.yaw or 0.0)]
+    heights = [scout.pose.z]
+    for node in chain:
+        params = node.skill_params
+        if node.skill_name == "TAKEOFF":
+            route.append(route[-1])
+            heights.append(params["altitude"])
+        elif node.skill_name == "GOTO":
+            route.append(Waypoint((params["x"], params["y"]), params["yaw"]))
+            heights.append(params["z"])
+        elif node.skill_name == SEARCH_SKILL:
+            sweep = precomputed_routes[node.node_id]
+            route.extend(sweep)
+            heights.extend([params["altitude"]] * len(sweep))
+    return route, heights
 
 
 def _search_node(
-    drone_id: str, item_id: str, polygon: list[XY], altitude: float, ctx: _PlanningContext,
-) -> PlanNode:
+    scout: DroneState, item_id: str, polygon: list[XY], altitude: float, ctx: _PlanningContext,
+) -> tuple[PlanNode, list[Waypoint]]:
     options = SearchParams(
         **ctx.options.model_dump(include=set(CameraScanConfig.model_fields)),
         polygon=polygon,
@@ -588,7 +651,8 @@ def _search_node(
         geofence_polygon=ctx.mission.frame.geofence_polygon,
         no_fly_zones=ctx.zones,
     )
-    return _node(drone_id, SEARCH_SKILL, options.model_dump(), item_id)
+    options, route = efficient_search_route(options, (scout.pose.x, scout.pose.y), _home(scout))
+    return _node(scout.drone_id, SEARCH_SKILL, options.model_dump(), item_id), route
 
 
 def _relook_node(
@@ -645,6 +709,24 @@ def _drop_node(drone_id: str, item_id: str, point: PointENU, options: ReconDeliv
     )
 
 
+def _carrier_delivery_chain(
+    carrier: DroneState, drop: PlanNode, confirmations: list[PlanNode],
+    ctx: _PlanningContext, graph: PlanGraph,
+) -> list[PlanNode]:
+    standby_alt = None
+    if confirmations:
+        confirm_z = max(float(node.skill_params["point"]["z"]) for node in confirmations)
+        drop_z = float(drop.skill_params["point"]["z"])
+        standby_alt = min(ctx.mission.frame.max_alt, max(confirm_z + 2.0, ctx.options.takeoff_altitude, drop_z))
+        if standby_alt <= confirm_z:
+            raise ValueError("场地限高不足以分隔查证与投送待命高度")
+    chain = _build_chain(carrier, [drop], ctx, _home(carrier, graph), standby_alt=standby_alt)
+    drop_node = next(node for node in chain if node.skill_name == DROP_SKILL)
+    # 进场航段可以与查证并行，只有投送指令需要等查证成功。
+    drop_node.depends_on.extend(node.node_id for node in confirmations)
+    return chain
+
+
 def _scheduled_drops(ctx: _PlanningContext, active_graph: PlanGraph) -> tuple[set[str], list[XY]]:
     ids: set[str] = set()
     coords: list[XY] = []
@@ -666,15 +748,10 @@ def _scheduled_drops(ctx: _PlanningContext, active_graph: PlanGraph) -> tuple[se
 
 def _transit_cost(ctx: _PlanningContext, start: XY, goal: XY, alt: float) -> float:
     try:
-        _, route = _safe_transit(ctx, start, goal, alt)
+        cruise, route = _safe_transit(ctx, start, goal, alt)
     except ValueError:
         return hypot(goal[0] - start[0], goal[1] - start[1]) + 1000.0
-    total = 0.0
-    cur = start
-    for wp in route:
-        total += hypot(wp.xy[0] - cur[0], wp.xy[1] - cur[1])
-        cur = wp.xy
-    return total
+    return route_length(route, start=start) + 2.5 * (cruise - alt)
 
 
 def _ordered_active_nodes(graph: PlanGraph, drone_id: str) -> list[PlanNode]:
@@ -787,25 +864,17 @@ def _append_scout_tasks(
     return True
 
 
-def _safe_transit(ctx: _PlanningContext, start: XY, goal: XY, preferred_alt: float) -> tuple[float, list[Any]]:
-    max_alt = ctx.mission.frame.max_alt
-    obstacle_tops = sorted({h + 0.5 for _, h in ctx.shapes if h is not None and preferred_alt < h + 0.5 <= max_alt})
-    attempts: list[tuple[float, float | None]] = [(preferred_alt, None)]
-    attempts.extend((alt, None) for alt in obstacle_tops)
-    if ctx.options.obstacle_clearance_m > 0.25:
-        attempts.append((preferred_alt, 0.25))
-    last_error: ValueError | None = None
-    for alt, margin in attempts:
-        try:
-            return alt, transit_waypoints(ctx.space(alt, margin), start, goal)
-        except ValueError as exc:
-            last_error = exc
-    assert last_error is not None
-    raise last_error
+def _safe_transit(ctx: _PlanningContext, start: XY, goal: XY, preferred_alt: float) -> tuple[float, list[Waypoint]]:
+    return efficient_transit(
+        start, goal, preferred_alt, ctx.mission.frame.max_alt,
+        ctx.shapes, ctx.options.obstacle_clearance_m, ctx.space,
+    )
 
 
 def _build_chain(
     drone: DroneState, tasks: list[PlanNode], ctx: _PlanningContext, home: XY | None,
+    *, standby_alt: float | None = None,
+    precomputed_routes: dict[str, list[Waypoint]] | None = None,
 ) -> list[PlanNode]:
     drone_id = drone.drone_id
     options = ctx.options
@@ -819,33 +888,42 @@ def _build_chain(
             raise ValueError(f"{drone_id} 的起飞点位于禁行区")
         nodes.append(_node(drone_id, "TAKEOFF", {"altitude": altitude}))
 
-    def approach(destination: XY, target_height: float) -> None:
+    def approach(destination: XY, target_height: float, *, descend: bool = False) -> None:
         nonlocal position, altitude
-        if hypot(position[0] - destination[0], position[1] - destination[1]) < 1e-4:
-            return
         cruise, route = _safe_transit(ctx, position, destination, max(altitude, target_height))
         if cruise > altitude + 1e-3:
-            yaw = route[0].yaw if route else atan2(destination[1] - position[1], destination[0] - position[0])
-            nodes.append(_node(drone_id, "GOTO", {
-                "x": position[0], "y": position[1], "z": cruise, "yaw": yaw, "speed": options.speed,
-            }))
-        nodes.extend(_node(drone_id, "GOTO", goto_params(wp, cruise, options.speed)) for wp in route)
+            nodes.append(_node(drone_id, "GOTO", goto_params(Waypoint(position, route[0].yaw), cruise, options.speed)))
+        if position != destination:
+            nodes.extend(_node(drone_id, "GOTO", goto_params(wp, cruise, options.speed)) for wp in route)
         position = destination
         altitude = cruise
+        if descend and cruise > target_height + 1e-3:
+            if not ctx.space(target_height).allows(destination, destination):
+                raise ValueError(f"扫描起点无法安全下降到 {target_height:g} 米：{destination}")
+            # 到达扫描起点正上方后垂直下降，避免首个扫描微步斜穿障碍。
+            nodes.append(_node(drone_id, "GOTO", goto_params(route[-1], target_height, options.speed)))
+            altitude = target_height
 
     for task in tasks:
         params = dict(task.skill_params)
         if task.skill_name == SEARCH_SKILL:
             search = SearchParams.model_validate(params)
-            route = sweep_route(search, search_space(search))
+            route = (
+                sweep_route(search, search_space(search))
+                if precomputed_routes is None else precomputed_routes[task.node_id]
+            )
             progress = ctx.kb.partial_progress.get(task.item_id)
             offset = progress.completed_steps if progress is not None else 0
             if offset >= len(route):
                 continue
             params["entry_xy"] = route[0].xy
-            approach(route[offset].xy, search.altitude)
+            approach(route[offset].xy, search.altitude, descend=True)
             position, altitude = route[-1].xy, search.altitude
-            nodes.append(_node(drone_id, SEARCH_SKILL, params, task.item_id))
+            # 初始链保留搜索节点 ID，联合视野可直接复用已验证的航线。
+            if precomputed_routes is not None:
+                nodes.append(task.model_copy(update={"skill_params": params}))
+            else:
+                nodes.append(_node(drone_id, SEARCH_SKILL, params, task.item_id))
         elif task.skill_name == INSPECT_SKILL:
             point = PointENU.model_validate(params["point"])
             approach((point.x, point.y), point.z)
@@ -860,7 +938,7 @@ def _build_chain(
             drop_z = safe_hover_altitude(
                 (point.x, point.y), point.z, ctx.mission.frame.min_alt, ctx.mission.frame.max_alt, ctx.shapes, ctx.space,
             )
-            approach((point.x, point.y), drop_z)
+            approach((point.x, point.y), max(drop_z, standby_alt) if standby_alt is not None else drop_z)
             params["point"] = point.model_copy(update={"z": drop_z}).model_dump(exclude_none=True)
             nodes.append(PlanNode(
                 node_id=task.node_id, drone_id=drone_id, skill_name=DROP_SKILL,

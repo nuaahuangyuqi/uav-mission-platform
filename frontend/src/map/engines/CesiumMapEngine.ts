@@ -221,7 +221,7 @@ export class CesiumMapEngine implements IMapEngine {
       live.add(id);
       live.add(id + '-label');
       const selected = scene.selection.kind === 'drone' && scene.selection.id === drone.drone_id;
-      redraw = this.syncAircraft(id, drone, selected, scene.layers.labels, changed, sampledAt) || redraw;
+      redraw = this.syncAircraft(id, drone, selected, scene.layers.labels, changed, sampledAt, scene.instantPose) || redraw;
     }
     for (const [id, aircraft] of this.aircraft) if (!droneKeys.has(id)) {
       const model = this.models.get(id);
@@ -454,7 +454,8 @@ export class CesiumMapEngine implements IMapEngine {
     return true;
   }
 
-  private syncAircraft(id: string, drone: Drone, selected: boolean, labels: boolean, reproject: boolean, sampledAt: number) {
+  private syncAircraft(id: string, drone: Drone, selected: boolean, labels: boolean, reproject: boolean, sampledAt: number,
+    instantPose = false) {
     const C = this.cesium;
     const online = drone.status !== 'OFFLINE';
     let aircraft = this.aircraft.get(id);
@@ -471,7 +472,7 @@ export class CesiumMapEngine implements IMapEngine {
       reproject = true;
     }
     // 地图也可能因选择或相机状态重绘，只有新的遥测对象才计入到达周期。
-    if (aircraft.lastSample !== drone) {
+    if (!instantPose && aircraft.lastSample !== drone) {
       const dt = sampledAt - aircraft.lastSampleAt;
       aircraft.lastSample = drone;
       aircraft.lastSampleAt = sampledAt;
@@ -485,9 +486,10 @@ export class CesiumMapEngine implements IMapEngine {
         aircraft.blendMs = Math.min(maxPoseBlendMs, Math.max(minPoseBlendMs, observed, aircraft.sampleIntervalMs + 15));
       }
     }
-    if (reproject) {
+    // 回看直接定位并取消尚未结束的插值，拖动速度也不参与实时遥测间隔估算。
+    if (reproject || instantPose) {
       this.movingAircraft.delete(id);
-      aircraft.pose = aircraft.from = aircraft.to = drone.pose;
+      aircraft.from = aircraft.to = drone.pose;
       this.positionAircraft(id, aircraft, drone.pose);
     } else if (!samePose(aircraft.to, drone.pose)) {
       aircraft.from = aircraft.pose;
@@ -504,7 +506,7 @@ export class CesiumMapEngine implements IMapEngine {
     const billboard = flat || !online || !model?.ready;
     const label = labels ? drone.drone_id + ' · ' + drone.battery_pct.toFixed(0) + '% · ' + droneStatusLabel(drone) : '';
     const style = JSON.stringify([selected, online, billboard, this.mode, label]);
-    if (aircraft.style === style) return reproject;
+    if (aircraft.style === style) return reproject || instantPose;
     aircraft.style = style;
     if (model?.show) model.modelMatrix = this.modelMatrix(aircraft.pose);
     const selection: EntitySelection = { kind: 'drone', id: drone.drone_id };

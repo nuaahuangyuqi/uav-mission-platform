@@ -2,11 +2,13 @@
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import pairwise
 from math import atan2, ceil, cos, floor, hypot, pi, radians, sin, tan
 from typing import NamedTuple
 
 import numpy as np
 from shapely.geometry import JOIN_STYLE, LineString, Point, Polygon
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from ump.algorithms.fov_search import CameraScanConfig, Waypoint, fov_geometry
@@ -55,19 +57,16 @@ def _normalize_yaw(angle: float) -> float:
 
 
 def _net_grid_cells(
-    polygon_vertices: list[XY],
+    area: BaseGeometry,
     prisms: list[_ObstaclePrism],
     step: float,
 ) -> np.ndarray:
     """在搜索区域内生成排除障碍物占地后的地面净空网格中心数组 (M, 2)。"""
-    poly = Polygon(polygon_vertices)
-    if not poly.is_valid:
-        poly = poly.buffer(0)
     if prisms:
         occupied = unary_union([prism.polygon for prism in prisms])
-        net = poly.difference(occupied)
+        net = area.difference(occupied)
     else:
-        net = poly
+        net = area
     if net.is_empty:
         return np.empty((0, 2), dtype=float)
 
@@ -160,31 +159,53 @@ def find_static_occluded_cells(
     sample_spacing_m: float = 2.0,
 ) -> np.ndarray:
     """在预规划阶段模拟扫描航线的 3D 遮挡视野，找出被障碍物挡住的阴影盲区网格。"""
-    prisms = _build_prisms(obstacles)
-    cells = _net_grid_cells(polygon_vertices, prisms, grid_step_m)
-    if cells.size == 0 or not route:
+    if not route:
         return np.empty((0, 2), dtype=float)
+    return find_joint_static_occluded_cells(
+        [polygon_vertices], [route], altitude, camera, obstacles,
+        grid_step_m=grid_step_m, sample_spacing_m=sample_spacing_m,
+    )
+
+
+def find_joint_static_occluded_cells(
+    area_polygons: list[list[XY]],
+    routes: list[list[Waypoint]],
+    altitude: float,
+    camera: CameraScanConfig,
+    obstacles: list[tuple[list[XY], float | None]],
+    *,
+    grid_step_m: float = DEFAULT_GRID_STEP_M,
+    sample_spacing_m: float = 2.0,
+    route_altitudes: list[list[float]] | None = None,
+) -> np.ndarray:
+    """合并搜索区并累计所有航线的视野，航点可使用各自的转场或扫描高度。"""
+    prisms = _build_prisms(obstacles)
+    polygons = [Polygon(vertices) for vertices in area_polygons]
+    area = unary_union([poly if poly.is_valid else poly.buffer(0) for poly in polygons])
+    cells = _net_grid_cells(area, prisms, grid_step_m)
 
     seen = np.zeros(len(cells), dtype=bool)
-    # 沿扫描航段等距采样相机位姿，精确复现航线过境时的真实遮挡可见性。
-    poses: list[tuple[float, float, float]] = [(route[0].xy[0], route[0].xy[1], route[0].yaw)]
-    for prev, curr in zip(route, route[1:]):
-        dist = hypot(curr.xy[0] - prev.xy[0], curr.xy[1] - prev.xy[1])
-        steps = max(1, ceil(dist / sample_spacing_m))
-        seg_yaw = curr.yaw if dist < 1e-6 else atan2(curr.xy[1] - prev.xy[1], curr.xy[0] - prev.xy[0])
-        for s in range(1, steps + 1):
-            ratio = s / steps
-            px = prev.xy[0] + (curr.xy[0] - prev.xy[0]) * ratio
-            py = prev.xy[1] + (curr.xy[1] - prev.xy[1]) * ratio
-            poses.append((px, py, seg_yaw))
-
-    for px, py, yaw in poses:
+    def mark_seen(x: float, y: float, z: float, yaw: float) -> None:
         unseen_idx = np.flatnonzero(~seen)
-        if unseen_idx.size == 0:
-            break
-        hit_local = visible_indices_from_pose(cells[unseen_idx], (px, py, altitude), yaw, camera, prisms)
-        if hit_local.size:
-            seen[unseen_idx[hit_local]] = True
+        hit = visible_indices_from_pose(cells[unseen_idx], (x, y, z), yaw, camera, prisms)
+        seen[unseen_idx[hit]] = True
+
+    for index, route in enumerate(routes):
+        if not route:
+            continue
+        heights = route_altitudes[index] if route_altitudes is not None else [altitude] * len(route)
+        mark_seen(*route[0].xy, heights[0], route[0].yaw)
+        # 水平转场和垂直升降均按实际 3D 航点采样，并共享同一份已见网格。
+        for (prev, prev_z), (curr, curr_z) in pairwise(zip(route, heights, strict=True)):
+            dx, dy, dz = curr.xy[0] - prev.xy[0], curr.xy[1] - prev.xy[1], curr_z - prev_z
+            steps = max(1, ceil(hypot(dx, dy, dz) / sample_spacing_m))
+            yaw = atan2(dy, dx) if hypot(dx, dy) > 1e-6 else curr.yaw
+            for step in range(1, steps):
+                fraction = step / steps
+                mark_seen(prev.xy[0] + dx * fraction, prev.xy[1] + dy * fraction, prev_z + dz * fraction, yaw)
+            mark_seen(*curr.xy, curr_z, curr.yaw)
+            if seen.all():
+                return cells[~seen]
     return cells[~seen]
 
 
@@ -198,7 +219,8 @@ def find_runtime_uncovered_cells(
 ) -> np.ndarray:
     """结合运行期真实已覆盖网格 covered_cells，计算搜索区内仍未被探测到的净空盲区。"""
     prisms = _build_prisms(obstacles)
-    cells = _net_grid_cells(polygon_vertices, prisms, grid_step_m)
+    area = Polygon(polygon_vertices)
+    cells = _net_grid_cells(area if area.is_valid else area.buffer(0), prisms, grid_step_m)
     if cells.size == 0:
         return np.empty((0, 2), dtype=float)
     if not covered_cells or coverage_cell_size_m <= 0:

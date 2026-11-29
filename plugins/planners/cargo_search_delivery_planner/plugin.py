@@ -6,7 +6,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from ump.algorithms.fov_search import (
-    CameraScanConfig, SearchParams, goto_params, obstacle_shapes, search_space, sweep_route, transit_waypoints,
+    CameraScanConfig, SearchParams, Waypoint, efficient_search_options, efficient_transit, goto_params,
+    obstacle_shapes, search_space, sweep_route,
 )
 from ump.algorithms.routing import XY, FlightSpace, flight_space
 from ump.core.models import (
@@ -101,11 +102,11 @@ class CargoSearchDeliveryPlanner(PlannerPlugin):
             if len(sub_polygons) == len(candidates):
                 for idx, (drone, poly) in enumerate(assign_polygons(candidates, sub_polygons), 1):
                     assignments[drone.drone_id].append(
-                        _search_node(drone.drone_id, f"{item.item_id}__part_{idx}", poly, altitude, ctx)
+                        _search_node(drone, f"{item.item_id}__part_{idx}", poly, altitude, ctx)
                     )
             else:
                 assignments[candidates[0].drone_id].append(
-                    _search_node(candidates[0].drone_id, item.item_id, vertices, altitude, ctx)
+                    _search_node(candidates[0], item.item_id, vertices, altitude, ctx)
                 )
         else:
             for item in mission.items:
@@ -113,7 +114,7 @@ class CargoSearchDeliveryPlanner(PlannerPlugin):
                 if not candidates:
                     raise ValueError(f"任务项 {item.item_id} 缺少满足载荷要求的待命无人机")
                 drone = min(candidates, key=lambda c: len(assignments[c.drone_id]))
-                assignments[drone.drone_id].append(_task_node(item, drone.drone_id, ctx))
+                assignments[drone.drone_id].append(_task_node(item, drone, ctx))
 
         nodes = [
             node for drone in drones if assignments[drone.drone_id]
@@ -280,21 +281,21 @@ def _context(mission: MissionIR, kb: WorldKB, config: BaseModel) -> _PlanningCon
     return _PlanningContext(mission, kb, options, obstacles, obstacle_shapes(obstacles))
 
 
-def _task_node(item: SpatialTaskItem, drone_id: str, ctx: _PlanningContext) -> PlanNode:
+def _task_node(item: SpatialTaskItem, drone: DroneState, ctx: _PlanningContext) -> PlanNode:
     if item.kind == "area":
         vertices = [(point.x, point.y) for point in item.geometry]
-        return _search_node(drone_id, item.item_id, vertices, item.geometry[0].z, ctx)
+        return _search_node(drone, item.item_id, vertices, item.geometry[0].z, ctx)
     if item.kind == "point":
         point = item.geometry[0]
         drop_z = drop_hover_altitude(
             (point.x, point.y), point.z, ctx.mission.frame.min_alt, ctx.mission.frame.max_alt, ctx.shapes, ctx.space,
         )
-        return _drop_node(drone_id, item.item_id, point.model_copy(update={"z": drop_z}), ctx.options)
+        return _drop_node(drone.drone_id, item.item_id, point.model_copy(update={"z": drop_z}), ctx.options)
     raise ValueError(f"当前规划器不支持任务项类型：{item.kind}")
 
 
 def _search_node(
-    drone_id: str, item_id: str, polygon: list[XY], altitude: float, ctx: _PlanningContext,
+    drone: DroneState, item_id: str, polygon: list[XY], altitude: float, ctx: _PlanningContext,
 ) -> PlanNode:
     options = SearchParams(
         **ctx.options.model_dump(include=set(CameraScanConfig.model_fields)),
@@ -305,7 +306,8 @@ def _search_node(
         geofence_polygon=ctx.mission.frame.geofence_polygon,
         no_fly_zones=ctx.zones,
     )
-    return _node(drone_id, SEARCH_SKILL, options.model_dump(), item_id)
+    options = efficient_search_options(options, (drone.pose.x, drone.pose.y), _home(drone))
+    return _node(drone.drone_id, SEARCH_SKILL, options.model_dump(), item_id)
 
 
 def _drop_node(drone_id: str, item_id: str, point: PointENU, options: CargoDeliveryPlannerConfig) -> PlanNode:
@@ -322,22 +324,11 @@ def _drop_node(drone_id: str, item_id: str, point: PointENU, options: CargoDeliv
     )
 
 
-def _safe_transit(ctx: _PlanningContext, start: XY, goal: XY, preferred_alt: float) -> tuple[float, list[Any]]:
-    """优先在期望高度绕障转场；若当前位置紧贴障碍缓冲或高度受阻，尝试升高越障或微调余量。"""
-    max_alt = ctx.mission.frame.max_alt
-    obstacle_tops = sorted({h + 0.5 for _, h in ctx.shapes if h is not None and preferred_alt < h + 0.5 <= max_alt})
-    attempts: list[tuple[float, float | None]] = [(preferred_alt, None)]
-    attempts.extend((alt, None) for alt in obstacle_tops)
-    if ctx.options.obstacle_clearance_m > 0.25:
-        attempts.append((preferred_alt, 0.25))
-    last_error: ValueError | None = None
-    for alt, margin in attempts:
-        try:
-            return alt, transit_waypoints(ctx.space(alt, margin), start, goal)
-        except ValueError as exc:
-            last_error = exc
-    assert last_error is not None
-    raise last_error
+def _safe_transit(ctx: _PlanningContext, start: XY, goal: XY, preferred_alt: float) -> tuple[float, list[Waypoint]]:
+    return efficient_transit(
+        start, goal, preferred_alt, ctx.mission.frame.max_alt,
+        ctx.shapes, ctx.options.obstacle_clearance_m, ctx.space,
+    )
 
 
 def _build_chain(
@@ -355,18 +346,21 @@ def _build_chain(
             raise ValueError(f"{drone_id} 的起飞点位于禁行区")
         nodes.append(_node(drone_id, "TAKEOFF", {"altitude": altitude}))
 
-    def approach(destination: XY, target_height: float) -> None:
+    def approach(destination: XY, target_height: float, *, descend: bool = False) -> None:
         nonlocal position, altitude
-        if position == destination:
-            return
         cruise, route = _safe_transit(ctx, position, destination, max(altitude, target_height))
         if cruise > altitude + 1e-3:
-            nodes.append(_node(drone_id, "GOTO", {
-                "x": position[0], "y": position[1], "z": cruise, "yaw": route[0].yaw, "speed": options.speed,
-            }))
-        nodes.extend(_node(drone_id, "GOTO", goto_params(wp, cruise, options.speed)) for wp in route)
+            nodes.append(_node(drone_id, "GOTO", goto_params(Waypoint(position, route[0].yaw), cruise, options.speed)))
+        if position != destination:
+            nodes.extend(_node(drone_id, "GOTO", goto_params(wp, cruise, options.speed)) for wp in route)
         position = destination
         altitude = cruise
+        if descend and cruise > target_height + 1e-3:
+            if not ctx.space(target_height).allows(destination, destination):
+                raise ValueError(f"扫描起点无法安全下降到 {target_height:g} 米：{destination}")
+            # 先完成水平转场，再垂直降至扫描高度。
+            nodes.append(_node(drone_id, "GOTO", goto_params(route[-1], target_height, options.speed)))
+            altitude = target_height
 
     for task in tasks:
         params = dict(task.skill_params)
@@ -378,7 +372,7 @@ def _build_chain(
             if offset >= len(route):
                 continue
             params["entry_xy"] = route[0].xy
-            approach(route[offset].xy, search.altitude)
+            approach(route[offset].xy, search.altitude, descend=True)
             position, altitude = route[-1].xy, search.altitude
             nodes.append(_node(drone_id, SEARCH_SKILL, params, task.item_id))
         elif task.skill_name == DROP_SKILL:
