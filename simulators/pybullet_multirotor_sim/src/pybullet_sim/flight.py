@@ -16,8 +16,8 @@ from shapely.ops import unary_union
 
 from .scene import XYZ, Scene, build_scene
 from .wire import (
-    CACHE_LIMIT, SKILLS, Command, DroneConfiguration, FleetDroneConfiguration, Goto,
-    Hover, Params, ReturnHome, Status, StopMode, Takeoff,
+    CACHE_LIMIT, CARGO_DROPPER, DROP_PAYLOAD, SKILLS, Command, DroneConfiguration, DropPayload,
+    FleetDroneConfiguration, Goto, Hover, Params, ReturnHome, Status, StopMode, Takeoff,
 )
 
 PHYSICS_HZ = 240
@@ -64,6 +64,7 @@ class Motion:
     distance: float = 0.0
     reference_speed: float = 0.0
     motors_off: bool = False
+    payload_name: str | None = None
 
 
 @dataclass
@@ -103,7 +104,7 @@ class Drone:
             "battery_pct": self.battery_pct,
             "active_cmd_id": motion.command.cmd_id if motion else None,
             "cmd_progress": motion.command.progress if motion else 0.0,
-            "capabilities": list(SKILLS),
+            "capabilities": [*SKILLS, DROP_PAYLOAD] if CARGO_DROPPER in self.payloads else list(SKILLS),
             "payloads": list(self.payloads),
         }
 
@@ -350,10 +351,19 @@ class Fleet:
             if z > 0 and z >= altitude - 0.3:
                 return None
             route = [(x, y, altitude)]
-        elif skill == "GOTO":
-            target = Goto.model_validate(params)
+        elif skill in {"GOTO", DROP_PAYLOAD}:
+            if skill == DROP_PAYLOAD:
+                if CARGO_DROPPER not in drone.payloads:
+                    raise ValueError("无人机未挂载 cargo_dropper")
+                drop = DropPayload.model_validate(params)
+                target = drop.point
+                motion.speed = min(drop.speed, MAX_SPEED)
+                motion.duration = drop.duration
+                motion.payload_name = drop.payload_name
+            else:
+                target = Goto.model_validate(params)
+                motion.speed = min(target.speed, MAX_SPEED)
             route = [(target.x, target.y, target.z)]
-            motion.speed = min(target.speed, MAX_SPEED)
             if target.yaw is not None:
                 motion.yaw = angle(target.yaw)
             elif dist((x, y), route[0][:2]) > 1e-6:
@@ -494,6 +504,10 @@ class Fleet:
                 else:
                     motion.command.progress = motion.elapsed / motion.duration
             return
+        if motion.skill == DROP_PAYLOAD and not motion.waypoints:
+            motion.elapsed += DT
+            self._hold_for_drop(drone, motion)
+            return
         target = motion.waypoints[0]
         near = dist(drone.position, target) <= POSITION_TOLERANCE
         slow = float(np.linalg.norm(state[10:13])) < 0.20
@@ -510,7 +524,10 @@ class Fleet:
             if not motion.waypoints:
                 drone.hold = target
                 drone.hold_yaw = motion.yaw
-                self._finish_motion(drone, "SUCCEEDED")
+                if motion.skill == DROP_PAYLOAD:
+                    self._hold_for_drop(drone, motion)
+                else:
+                    self._finish_motion(drone, "SUCCEEDED")
                 return
             motion.segment_start = None
             motion.distance = motion.reference_speed = 0.0
@@ -518,7 +535,18 @@ class Fleet:
         if motion.length > 0:
             route = [drone.position, *motion.waypoints]
             remaining = sum(dist(a, b) for a, b in zip(route, route[1:]))
-            motion.command.progress = max(motion.command.progress, min(0.999, 1 - remaining / motion.length))
+            progress = min(0.999, 1 - remaining / motion.length)
+            motion.command.progress = max(motion.command.progress, progress * (0.5 if motion.skill == DROP_PAYLOAD else 1.0))
+
+    def _hold_for_drop(self, drone: Drone, motion: Motion) -> None:
+        assert motion.duration is not None
+        if motion.elapsed >= motion.duration:
+            motion.command.result = {
+                "dropped": True, "payload_name": motion.payload_name, "drop_pose": drone.pose(),
+            }
+            self._finish_motion(drone, "SUCCEEDED")
+        else:
+            motion.command.progress = 0.5 + 0.5 * motion.elapsed / motion.duration
 
     @staticmethod
     def _hold_here(drone: Drone) -> None:
@@ -526,9 +554,13 @@ class Fleet:
         drone.hold_yaw = drone.yaw
 
     def _preempt(self, drone: Drone) -> None:
-        # 同步移交指令与悬停参考，闭环在后续物理步逐渐消除真实速度。
         if drone.recovery_body is None:
             self._hold_here(drone)
+        if drone.motion is not None and drone.motion.skill == DROP_PAYLOAD:
+            # 投放取消须在回执前刹停，之后由原有物理控制器接管悬停。
+            zero = (0.0, 0.0, 0.0)
+            p.resetBaseVelocity(drone.body, zero, zero, physicsClientId=self.client)
+            drone.observation[10:16] = 0.0
         self._reset_controller(drone)
         self._finish_motion(drone, "PREEMPTED")
 
@@ -543,7 +575,7 @@ class Fleet:
         command.error = error
         if status == "SUCCEEDED":
             command.progress = 1.0
-        command.result = {"pose": drone.pose()}
+        command.result = {"pose": drone.pose(), **command.result}
         drone.terminal[command.cmd_id] = command
         if len(drone.terminal) > CACHE_LIMIT:
             drone.terminal.popitem(last=False)

@@ -1,7 +1,8 @@
-import type { BoundingSphere, Cartesian2, Cartesian3, Entity, Model, ScreenSpaceEventHandler, Viewer } from 'cesium';
-import { enuToLla, llaToEnu } from '../../utils/geo';
+import type { BoundingSphere, Cartesian2, Cartesian3, ConstantPositionProperty, ConstantProperty, Entity, Matrix4, Model, Polyline, PolylineCollection, ScreenSpaceEventHandler, Viewer } from 'cesium';
+import type { Drone } from '../../types';
+import { llaToEnu } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
-import { boundsPoints, DRONE_FOOTPRINT_M, entityKey, gridStep, originOf, scaleInfo, sceneShapes } from '../scene';
+import { boundsPoints, DRONE_FOOTPRINT_M, entityKey, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { Basemap, EntitySelection, IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, ViewMode } from '../types';
 
 type Cesium = NonNullable<Window['Cesium']>;
@@ -10,6 +11,23 @@ const zero = { x: 0, y: 0, z: 0 };
 const modelUrl = '/assets/models/quadcopter.glb';
 const modelWidthMeters = 0.68444115;
 const modelLengthMeters = 0.56967190;
+const modelSkidBottom = 0.01199999824;
+const maximumZoomDistance = 250_000;
+const poseBlendMs = 150;
+const aircraftKey = (id: string) => entityKey('drone', JSON.stringify(id));
+const ring = Array.from({ length: 64 }, (_, index) => {
+  const angle = index * Math.PI / 32;
+  return [Math.cos(angle) * DRONE_FOOTPRINT_M * .9, Math.sin(angle) * DRONE_FOOTPRINT_M * .9];
+});
+type Aircraft = {
+  from: PointENU; to: PointENU; pose: PointENU; startedAt: number;
+  position: ConstantPositionProperty; rotation: ConstantProperty;
+  stem: Polyline; footprint: Polyline; style: string;
+};
+
+function samePose(a: PointENU, b: PointENU) {
+  return a.x === b.x && a.y === b.y && a.z === b.z && (a.yaw ?? 0) === (b.yaw ?? 0);
+}
 
 export class CesiumMapEngine implements IMapEngine {
   readonly id = 'cesium-3d';
@@ -23,17 +41,23 @@ export class CesiumMapEngine implements IMapEngine {
   private mode: ViewMode = '3d';
   private preset: Basemap = 'dark-grid';
   private gridVisible = true;
-  private gridKeys = new Set<string>();
+  private gridLines?: PolylineCollection;
+  private gridMarkers: Entity[] = [];
   private gridSignature = '';
+  private draftLine!: Polyline;
+  private enuFrame!: Matrix4;
   private entities = new Map<string, Entity>();
   private selections = new Map<string, EntitySelection>();
   private models = new Map<string, Model>();
   private modelFailures = new Set<string>();
   private labelImages = new Map<string, HTMLCanvasElement>();
   private shapeSignatures = new Map<string, string>();
+  private aircraftLines!: PolylineCollection;
+  private aircraft = new Map<string, Aircraft>();
+  private movingAircraft = new Set<string>();
+  private followed?: { id: string; position: Cartesian3 };
   private lastCamera = 0;
   private lastMove = 0;
-  private failures = 0;
 
   mount(host: HTMLElement, callbacks: MapEngineCallbacks) {
     const C = window.Cesium;
@@ -50,19 +74,35 @@ export class CesiumMapEngine implements IMapEngine {
       scene3DOnly: false, requestRenderMode: true, maximumRenderTimeChange: Infinity, showRenderLoopErrors: false,
     });
     this.viewer = viewer;
+    this.updateEnuFrame();
+    // 动态投影在局部米制坐标下写入同一批图元，避免近景精度损失和异步重建带来的跳动。
+    this.aircraftLines = viewer.scene.primitives.add(new C.PolylineCollection({ modelMatrix: this.enuFrame }));
+    const drawing = viewer.scene.primitives.add(new C.PolylineCollection());
+    this.draftLine = drawing.add({ show: false, width: 2, material: C.Material.fromType('PolylineDash', {
+      color: C.Color.fromCssColorString('#d3fbff'), dashLength: 14,
+    }) });
     viewer.scene.globe.baseColor = C.Color.fromCssColorString('#0b1220');
     viewer.scene.backgroundColor = C.Color.fromCssColorString('#0b1220');
     if (viewer.scene.sun) viewer.scene.sun.show = false;
     if (viewer.scene.moon) viewer.scene.moon.show = false;
     viewer.scene.fog.enabled = false;
     viewer.scene.globe.enableLighting = false;
-    viewer.scene.screenSpaceCameraController.minimumZoomDistance = 2;
+    const controller = viewer.scene.screenSpaceCameraController;
+    controller.minimumZoomDistance = 2;
+    controller.maximumZoomDistance = maximumZoomDistance;
+    // 随包 Cesium 1.86 仍会对惯性系数 0 做余速衰减，只有到 1 才跳过惯性分支。
+    controller.inertiaSpin = controller.inertiaTranslate = controller.inertiaZoom = 1;
+    // 相机以椭球为手势参照，拖动和缩放时不从深度缓冲区拾取无人机等前景物体。
+    viewer.scene.useDepthPicking = false;
     viewer.screenSpaceEventHandler.removeInputAction(C.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
     viewer.screenSpaceEventHandler.removeInputAction(C.ScreenSpaceEventType.LEFT_CLICK);
-    viewer.camera.moveEnd.addEventListener(() => { this.reportCamera(true); this.drawGrid(); });
+    viewer.camera.moveEnd.addEventListener(() => this.reportCamera(true));
+    viewer.scene.preUpdate.addEventListener(this.animateAircraft);
     viewer.scene.postRender.addEventListener(() => this.reportCamera());
     viewer.scene.renderError.addEventListener((_scene: unknown, error: unknown) => callbacks.onFailure?.(error));
     host.addEventListener('contextmenu', this.preventMenu);
+    host.addEventListener('pointerdown', this.interruptFlight, true);
+    host.addEventListener('wheel', this.interruptFlight, { capture: true, passive: true });
     this.events = new C.ScreenSpaceEventHandler(viewer.scene.canvas);
     this.installHandlers();
     this.resetView();
@@ -70,6 +110,8 @@ export class CesiumMapEngine implements IMapEngine {
 
   unmount() {
     this.host?.removeEventListener('contextmenu', this.preventMenu);
+    this.host?.removeEventListener('pointerdown', this.interruptFlight, true);
+    this.host?.removeEventListener('wheel', this.interruptFlight, true);
     this.events?.destroy();
     if (this.viewer && !this.viewer.isDestroyed()) this.viewer.destroy();
     this.viewer = undefined;
@@ -82,13 +124,26 @@ export class CesiumMapEngine implements IMapEngine {
     if (!viewer) return;
     const first = !this.scene;
     const changed = JSON.stringify(originOf(this.scene)) !== JSON.stringify(originOf(scene));
+    const themeChanged = scene.theme !== this.scene?.theme;
     this.scene = scene;
     const C = this.cesium;
-    const background = C.Color.fromCssColorString(scene.theme === 'light' ? '#dce5f0' : '#0b1220');
-    viewer.scene.globe.baseColor = background;
-    viewer.scene.backgroundColor = background;
+    if (changed) {
+      this.updateEnuFrame();
+      this.aircraftLines.modelMatrix = this.enuFrame;
+      this.followed = undefined;
+    }
+    if (themeChanged) {
+      const background = C.Color.fromCssColorString(scene.theme === 'light' ? '#dce5f0' : '#0b1220');
+      viewer.scene.globe.baseColor = background;
+      viewer.scene.backgroundColor = background;
+    }
     const live = new Set<string>();
+    let redraw = themeChanged || changed;
+    const wasDrawing = this.draftLine.show;
+    this.draftLine.show = scene.draft.length > 1;
+    redraw ||= wasDrawing !== this.draftLine.show;
     const mark = (key: string, options: Entity.ConstructorOptions, selection?: EntitySelection) => {
+      redraw = true;
       live.add(key);
       this.mark(key, options);
       if (selection) this.selections.set(key, selection);
@@ -104,18 +159,24 @@ export class CesiumMapEngine implements IMapEngine {
         this.shapeSignatures.set(id, signature);
         const color = C.Color.fromCssColorString(selected ? '#edfbff' : shape.color);
         const line = shape.dash ? new C.PolylineDashMaterialProperty({ color, dashLength: 14 }) : color;
-        const points = shape.ground ? shape.points.map(point => ({ ...point, z: 0.12 })) : shape.points;
-        const positions = points.map(point => this.cartesian(point));
+        const positions = shape.points.map(point => this.cartesian(point));
         const outline = shape.polygon && positions.length > 2 ? [...positions, positions[0]] : positions;
+        // 草稿随鼠标更新，直接移动预览折线，避免异步重建实体时只能看到顶点。
+        if (id === 'draft') { this.draftLine.positions = positions; redraw = true; }
         mark(id, {
           position: positions[0],
           ...(shape.polygon && positions.length > 2 && {
-            polygon: { hierarchy: new C.PolygonHierarchy(positions), material: color.withAlpha(shape.height ? .28 : .2),
-              perPositionHeight: shape.height === undefined, height: shape.height ? originOf(scene).alt_amsl + .1 : undefined,
-              extrudedHeight: shape.height ? originOf(scene).alt_amsl + shape.height : undefined },
+            polygon: {
+              hierarchy: new C.PolygonHierarchy(shape.height
+                ? shape.points.map(point => this.cartesian({ ...point, z: shape.height! })) : positions),
+              material: color.withAlpha(shape.opacity ?? (shape.height ? .28 : .2)),
+              perPositionHeight: true, arcType: C.ArcType.NONE,
+              extrudedHeight: shape.height ? originOf(scene).alt_amsl + ground.solid : undefined,
+              outline: shape.outline, outlineColor: color,
+            },
           }),
-          ...(!shape.fillOnly && outline.length > 1 && {
-            polyline: { positions: outline, width: selected ? 3 : 2, material: line, arcType: C.ArcType.NONE },
+          ...(id !== 'draft' && !shape.fillOnly && outline.length > 1 && {
+            polyline: { positions: outline, width: shape.width ?? (selected ? 3 : 2), material: line, arcType: C.ArcType.NONE },
           }),
           ...(positions.length === 1 && { point: { pixelSize: 10, color, outlineColor: C.Color.WHITE, outlineWidth: 1,
             disableDepthTestDistance: Infinity } }),
@@ -129,6 +190,10 @@ export class CesiumMapEngine implements IMapEngine {
     }
     for (const target of scene.targets) {
       const id = entityKey('target', target.target_id);
+      live.add(id);
+      const signature = JSON.stringify([target.pose, target.confirmed, target.label]);
+      if (!changed && this.shapeSignatures.get(id) === signature) continue;
+      this.shapeSignatures.set(id, signature);
       const color = C.Color.fromCssColorString(target.confirmed ? '#56e49b' : '#ffb760');
       mark(id, { position: this.cartesian(target.pose), billboard: {
         image: '/icons/target.svg', width: 30, height: 30, color, disableDepthTestDistance: Infinity,
@@ -137,39 +202,33 @@ export class CesiumMapEngine implements IMapEngine {
     }
     const droneKeys = new Set<string>();
     for (const drone of scene.drones) {
-      const id = entityKey('drone', drone.drone_id);
+      const id = aircraftKey(drone.drone_id);
       droneKeys.add(id);
-      const pose = drone.pose;
-      const position = this.cartesian(pose);
-      const online = drone.status !== 'OFFLINE';
-      const model = this.updateModel(id, position, pose.yaw ?? 0, online);
+      live.add(id);
+      live.add(id + '-label');
       const selected = scene.selection.kind === 'drone' && scene.selection.id === drone.drone_id;
-      if (model) model.color = selected ? C.Color.CYAN : C.Color.WHITE;
-      mark(id, { position, billboard: { image: '/icons/uav.svg', width: DRONE_FOOTPRINT_M, height: DRONE_FOOTPRINT_M,
-        sizeInMeters: true, show: !model?.ready || this.mode === '2d',
-        color: selected ? C.Color.CYAN : online ? C.Color.WHITE : C.Color.GRAY,
-        rotation: (pose.yaw ?? 0) - Math.PI / 2, disableDepthTestDistance: Infinity },
-      }, { kind: 'drone', id: drone.drone_id });
-      if (pose.z > .1) mark(id + '-drop', { polyline: { positions: [position, this.cartesian({ ...pose, z: .05 })],
-        width: 1, material: C.Color.CYAN.withAlpha(.65), arcType: C.ArcType.NONE } });
-      if (scene.layers.labels) mark(id + '-label', { position, billboard: {
-        image: this.labelPlate(id, drone.drone_id + ' · ' + drone.battery_pct.toFixed(0) + '% · ' + droneStatusLabel(drone)),
-        pixelOffset: new C.Cartesian2(0, -34), disableDepthTestDistance: Infinity,
-      } }, { kind: 'drone', id: drone.drone_id });
+      redraw = this.syncAircraft(id, drone, selected, scene.layers.labels, changed) || redraw;
     }
-    for (const [id, model] of this.models) if (!droneKeys.has(id)) {
-      viewer.scene.primitives.remove(model); this.models.delete(id); this.modelFailures.delete(id);
+    for (const [id, aircraft] of this.aircraft) if (!droneKeys.has(id)) {
+      const model = this.models.get(id);
+      if (model) viewer.scene.primitives.remove(model);
+      this.aircraftLines.remove(aircraft.stem);
+      this.aircraftLines.remove(aircraft.footprint);
+      this.movingAircraft.delete(id);
+      this.aircraft.delete(id); this.models.delete(id); this.modelFailures.delete(id); this.labelImages.delete(id);
     }
-    for (const [id, entity] of this.entities) if (!live.has(id) && !this.gridKeys.has(id)) {
+    for (const [id, entity] of this.entities) if (!live.has(id)) {
+      redraw = true;
       viewer.entities.remove(entity); this.entities.delete(id); this.selections.delete(id); this.shapeSignatures.delete(id);
     }
     viewer.entities.resumeEvents();
-    this.drawGrid();
-    viewer.scene.requestRender();
+    this.buildGrid();
     if (changed || first) {
       if (boundsPoints(scene).length) this.fitScene();
       else this.resetView();
     }
+    if (this.moveFollowCamera()) redraw = true;
+    if (redraw) viewer.scene.requestRender();
   }
 
   setViewMode(mode: ViewMode) {
@@ -178,6 +237,8 @@ export class CesiumMapEngine implements IMapEngine {
     const center = this.centerOnGround();
     const height = viewer.camera.positionCartographic.height;
     this.mode = mode;
+    this.aircraftLines.show = mode === '3d';
+    this.followed = undefined;
     if (mode === '2d') viewer.scene.morphTo2D(0);
     else viewer.scene.morphTo3D(0);
     this.setCamera(center ?? zero, Math.max(8, height - originOf(this.scene).alt_amsl));
@@ -187,7 +248,6 @@ export class CesiumMapEngine implements IMapEngine {
     const viewer = this.viewer;
     if (!viewer || this.preset === preset) return;
     this.preset = preset;
-    this.failures = 0;
     viewer.imageryLayers.removeAll();
     if (preset !== 'dark-grid') {
       const layers = preset === 'tianditu-img' ? ['img', 'cia'] : ['vec', 'cva'];
@@ -195,24 +255,28 @@ export class CesiumMapEngine implements IMapEngine {
         const provider = new this.cesium.UrlTemplateImageryProvider({
           url: 'https://t{s}.tianditu.gov.cn/' + layer + '_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=' + layer +
             '&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=' + token,
-          subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'], maximumLevel: 18,
+          subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+          tilingScheme: new this.cesium.WebMercatorTilingScheme(), minimumLevel: 1, maximumLevel: 18,
           credit: '天地图',
         });
-        provider.errorEvent.addEventListener((error: { retry: boolean }) => {
-          error.retry = false;
-          if (++this.failures >= 3) queueMicrotask(() => {
-            if (this.preset !== preset || this.viewer !== viewer) return;
-            this.setBasemap('dark-grid');
-            this.callbacks?.onBasemapChange?.('dark-grid');
-          });
-        });
+        // 影像和注记分别保留已加载的瓦片。单块失败交给 Cesium 的瓦片生命周期处理。
+        provider.errorEvent.addEventListener(error => { error.retry = false; });
+        const requestImage = provider.requestImage.bind(provider);
+        // Cesium 1.86 的失败瓦片会回查父级，直到 0 级。拦下天地图服务范围外的父瓦片。
+        provider.requestImage = (x, y, level, request) => level < provider.minimumLevel
+          ? Promise.reject(new Error('天地图没有该瓦片层级')) : requestImage(x, y, level, request);
         viewer.imageryLayers.addImageryProvider(provider);
       }
     }
-    this.drawGrid();
     viewer.scene.requestRender();
   }
-  setGridVisible(visible: boolean) { this.gridVisible = visible; this.drawGrid(); }
+  setGridVisible(visible: boolean) {
+    if (visible === this.gridVisible) return;
+    this.gridVisible = visible;
+    if (this.gridLines) this.gridLines.show = visible;
+    for (const marker of this.gridMarkers) marker.show = visible;
+    this.viewer?.scene.requestRender();
+  }
   zoomIn() { this.zoom(.67); }
   zoomOut() { this.zoom(1.5); }
   resize() { this.viewer?.resize(); this.viewer?.scene.requestRender(); this.reportCamera(true); }
@@ -234,7 +298,7 @@ export class CesiumMapEngine implements IMapEngine {
     if (!viewer) return;
     const C = this.cesium;
     viewer.camera.flyToBoundingSphere(sphere, {
-      duration: .55, offset: new C.HeadingPitchRange(0, C.Math.toRadians(this.mode === '2d' ? -90 : -60), range),
+      duration: .55, offset: new C.HeadingPitchRange(0, C.Math.toRadians(this.mode === '2d' ? -90 : -60), Math.min(range, maximumZoomDistance)),
     });
     viewer.scene.requestRender();
   }
@@ -242,6 +306,7 @@ export class CesiumMapEngine implements IMapEngine {
     const viewer = this.viewer;
     if (!viewer) return;
     const C = this.cesium;
+    height = Math.min(height, maximumZoomDistance);
     if (this.mode === '2d') {
       viewer.camera.setView({ destination: this.cartesian({ ...point, z: height }), orientation: {
         heading: 0, pitch: -Math.PI / 2, roll: 0,
@@ -251,22 +316,28 @@ export class CesiumMapEngine implements IMapEngine {
         orientation: { heading: 0, pitch: -Math.PI / 3, roll: 0 } });
     }
     this.reportCamera(true);
-    this.drawGrid();
     viewer.scene.requestRender();
   }
   private zoom(factor: number) {
     const viewer = this.viewer;
     if (!viewer) return;
-    const height = Math.max(3, viewer.camera.positionCartographic.height - originOf(this.scene).alt_amsl);
-    if (factor < 1 && height <= 3) return;
-    viewer.camera.zoomIn(height * (1 - factor));
+    const height = this.mode === '2d' ? viewer.camera.getMagnitude()
+      : viewer.camera.positionCartographic.height - originOf(this.scene).alt_amsl;
+    const next = Math.max(3, Math.min(maximumZoomDistance, height * factor));
+    if (next === height) return;
+    viewer.camera.cancelFlight();
+    viewer.camera.zoomIn(height - next);
     this.reportCamera(true);
-    this.drawGrid();
     viewer.scene.requestRender();
   }
+  private updateEnuFrame() {
+    const C = this.cesium;
+    const { lon, lat, alt_amsl } = originOf(this.scene);
+    this.enuFrame = C.Transforms.eastNorthUpToFixedFrame(C.Cartesian3.fromDegrees(lon, lat, alt_amsl));
+  }
   private cartesian(point: PointENU) {
-    const [lat, lon, height] = enuToLla(originOf(this.scene), point);
-    return this.cesium.Cartesian3.fromDegrees(lon, lat, height);
+    const C = this.cesium;
+    return C.Matrix4.multiplyByPoint(this.enuFrame, new C.Cartesian3(point.x, point.y, point.z), new C.Cartesian3());
   }
   private projectGridPoint(position: Cartesian2) {
     const viewer = this.viewer!;
@@ -308,49 +379,163 @@ export class CesiumMapEngine implements IMapEngine {
     this.callbacks?.onCameraChange({ height: camera.positionCartographic.height, headingDeg: this.cesium.Math.toDegrees(camera.heading),
       pitchDeg: this.cesium.Math.toDegrees(camera.pitch), ...scaleInfo(this.metersPerPixel()) });
   }
-  private drawGrid() {
-    const viewer = this.viewer;
-    if (!viewer) return;
-    const origin = originOf(this.scene);
-    const step = gridStep(this.metersPerPixel());
-    const center = this.centerOnGround() ?? zero;
-    const i = Math.round(center.x / step), j = Math.round(center.y / step);
-    const show = this.gridVisible;
+  private buildGrid() {
+    const viewer = this.viewer!;
+    const C = this.cesium;
+    const bounds = siteGrid(this.scene?.frame);
     const light = this.scene?.theme === 'light';
-    const signature = JSON.stringify([origin, step, i, j, show, light]);
+    const signature = JSON.stringify([originOf(this.scene), bounds, light]);
     if (signature === this.gridSignature) return;
     this.gridSignature = signature;
-    for (const id of this.gridKeys) {
-      viewer.entities.removeById(id); this.entities.delete(id);
-    }
-    this.gridKeys.clear();
-    if (show) {
-      const C = this.cesium;
-      const edge = 18;
-      const left = Math.min(0, (i - edge) * step), right = Math.max(0, (i + edge) * step);
-      const bottom = Math.min(0, (j - edge) * step), top = Math.max(0, (j + edge) * step);
-      const line = (id: string, a: PointENU, b: PointENU, axis: boolean) => {
-        this.gridKeys.add(id);
-        this.mark(id, { polyline: { positions: [this.cartesian(a), this.cartesian(b)], width: axis ? 2 : 1,
-          material: C.Color.fromCssColorString(axis ? (light ? '#6385a1' : '#447d96') : (light ? '#a5b9d0' : '#213652')),
-          arcType: C.ArcType.NONE } });
-      };
-      for (let k = -edge; k <= edge; k++) {
-        const x = (i + k) * step, y = (j + k) * step;
-        if (x !== 0) line('grid-x' + k, { x, y: (j - edge) * step, z: .04 }, { x, y: (j + edge) * step, z: .04 }, false);
-        if (y !== 0) line('grid-y' + k, { x: (i - edge) * step, y, z: .04 }, { x: (i + edge) * step, y, z: .04 }, false);
-      }
-      line('grid-e', { x: left, y: 0, z: .09 }, { x: right, y: 0, z: .09 }, true);
-      line('grid-n', { x: 0, y: bottom, z: .09 }, { x: 0, y: top, z: .09 }, true);
-      for (const [id, point, text] of [['east', { x: step, y: 0, z: .1 }, 'E ↗'],
-        ['north', { x: 0, y: step, z: .1 }, 'N ↑'], ['origin', { ...zero, z: .1 }, '原点']] as const) {
-        this.gridKeys.add(id);
-        this.mark(id, { position: this.cartesian(point), label: { text, font: '12px monospace',
-          fillColor: C.Color.fromCssColorString(light ? '#315d7f' : '#7ca9ba'), pixelOffset: new C.Cartesian2(12, 12) } });
-      }
-    }
+    if (this.gridLines) viewer.scene.primitives.remove(this.gridLines);
+    for (const marker of this.gridMarkers) viewer.entities.remove(marker);
+    const lines = new C.PolylineCollection({ show: this.gridVisible });
+    const { step, left, right, bottom, top } = bounds;
+    const material = C.Material.fromType('Color', { color: C.Color.fromCssColorString(light ? '#a5b9d0' : '#28415d') });
+    const axisMaterial = C.Material.fromType('Color', { color: C.Color.fromCssColorString(light ? '#5b809c' : '#528da7') });
+    const line = (x1: number, y1: number, x2: number, y2: number, axis = false) => {
+      lines.add({
+        positions: [this.cartesian({ x: x1, y: y1, z: ground.grid }), this.cartesian({ x: x2, y: y2, z: ground.grid })],
+        width: axis ? 2 : 1, material: axis ? axisMaterial : material,
+      });
+    };
+    for (let x = left; x <= right; x += step) if (x) line(x, bottom, x, top);
+    for (let y = bottom; y <= top; y += step) if (y) line(left, y, right, y);
+    line(left, 0, right, 0, true);
+    line(0, bottom, 0, top, true);
+    this.gridLines = viewer.scene.primitives.add(lines);
+    this.gridMarkers = ([[right, 0, 'E'], [0, top, 'N'], [0, 0, '原点']] as const).map(([x, y, text]) => {
+      const color = C.Color.fromCssColorString(light ? '#315d7f' : '#8ec4d6');
+      return viewer.entities.add({ show: this.gridVisible,
+        position: this.cartesian({ x, y, z: ground.grid }),
+        point: text === '原点' ? { pixelSize: 6, color } : undefined,
+        label: { text, font: '12px monospace', fillColor: color, pixelOffset: new C.Cartesian2(9, -11) },
+      });
+    });
     viewer.scene.requestRender();
   }
+
+  private syncAircraft(id: string, drone: Drone, selected: boolean, labels: boolean, reproject: boolean) {
+    const C = this.cesium;
+    const online = drone.status !== 'OFFLINE';
+    let aircraft = this.aircraft.get(id);
+    if (!aircraft) {
+      const { pose } = drone;
+      aircraft = {
+        from: pose, to: pose, pose, startedAt: 0, style: '',
+        position: new C.ConstantPositionProperty(), rotation: new C.ConstantProperty(),
+        stem: this.aircraftLines.add({ id, width: 2, show: false, material: C.Material.fromType('Color') }),
+        footprint: this.aircraftLines.add({ id, width: 2, loop: true, material: C.Material.fromType('Color') }),
+      };
+      this.aircraft.set(id, aircraft);
+      reproject = true;
+    }
+    if (reproject) {
+      this.movingAircraft.delete(id);
+      aircraft.pose = aircraft.from = aircraft.to = drone.pose;
+      this.positionAircraft(id, aircraft, drone.pose);
+    } else if (!samePose(aircraft.to, drone.pose)) {
+      aircraft.from = aircraft.pose;
+      aircraft.to = drone.pose;
+      aircraft.startedAt = performance.now();
+      this.movingAircraft.add(id);
+    }
+    const model = this.models.get(id) ?? (online && this.mode === '3d' ? this.createModel(id) : undefined);
+    if (model) {
+      model.show = online && this.mode === '3d';
+      model.color = selected ? C.Color.CYAN : C.Color.WHITE;
+    }
+    const billboard = !online || !model?.ready || this.mode === '2d';
+    const label = labels ? drone.drone_id + ' · ' + drone.battery_pct.toFixed(0) + '% · ' + droneStatusLabel(drone) : '';
+    const style = JSON.stringify([selected, online, billboard, this.mode, label]);
+    if (aircraft.style === style) return reproject;
+    aircraft.style = style;
+    if (model?.show) model.modelMatrix = this.modelMatrix(aircraft.pose);
+    const selection: EntitySelection = { kind: 'drone', id: drone.drone_id };
+    const color = selected ? C.Color.CYAN : online ? C.Color.WHITE : C.Color.GRAY;
+    this.mark(id, { position: aircraft.position, billboard: { image: '/icons/uav.svg',
+      width: DRONE_FOOTPRINT_M, height: DRONE_FOOTPRINT_M, sizeInMeters: true, show: billboard,
+      color, rotation: aircraft.rotation, disableDepthTestDistance: Infinity } });
+    this.mark(id + '-label', { position: aircraft.position, billboard: label ? {
+      image: this.labelPlate(id, label), pixelOffset: new C.Cartesian2(0, -34), disableDepthTestDistance: Infinity,
+    } : undefined });
+    aircraft.stem.material.uniforms.color = color.withAlpha(.65);
+    aircraft.footprint.material.uniforms.color = color.withAlpha(.8);
+    this.selections.set(id, selection);
+    this.selections.set(id + '-label', selection);
+    return true;
+  }
+
+  private animateAircraft = () => {
+    if (!this.movingAircraft.size) return;
+    // Cesium 处理完相机输入后才插值，再在同一帧绘制模型、投影和标签。
+    const now = performance.now();
+    for (const id of this.movingAircraft) {
+      const aircraft = this.aircraft.get(id)!;
+      const { from, to } = aircraft;
+      const factor = Math.max(0, Math.min(1, (now - aircraft.startedAt) / poseBlendMs));
+      const yaw = from.yaw ?? 0;
+      const turn = (to.yaw ?? 0) - yaw;
+      // 偏航跨过 ±π 时走最短角度，模型、标签和地面投影共用同一帧位姿。
+      this.positionAircraft(id, aircraft, factor === 1 ? to : {
+        x: from.x + (to.x - from.x) * factor, y: from.y + (to.y - from.y) * factor,
+        z: from.z + (to.z - from.z) * factor, yaw: yaw + Math.atan2(Math.sin(turn), Math.cos(turn)) * factor,
+      });
+      if (factor === 1) this.movingAircraft.delete(id);
+    }
+    this.moveFollowCamera();
+    this.viewer?.scene.requestRender();
+  };
+
+  private positionAircraft(id: string, aircraft: Aircraft, pose: PointENU) {
+    const C = this.cesium;
+    const previous = aircraft.pose;
+    const position = this.cartesian(pose);
+    aircraft.pose = pose;
+    aircraft.position.setValue(position);
+    aircraft.rotation.setValue((pose.yaw ?? 0) - Math.PI / 2);
+    aircraft.stem.show = pose.z > .06;
+    if (aircraft.stem.show) aircraft.stem.positions = [
+      new C.Cartesian3(pose.x, pose.y, pose.z), new C.Cartesian3(pose.x, pose.y, ground.footprint),
+    ];
+    if (!aircraft.footprint.positions.length || previous.x !== pose.x || previous.y !== pose.y) {
+      aircraft.footprint.positions = ring.map(([x, y]) => new C.Cartesian3(pose.x + x, pose.y + y, ground.footprint));
+    }
+    const model = this.models.get(id);
+    if (model?.show) model.modelMatrix = this.modelMatrix(pose);
+  }
+
+  private moveFollowCamera() {
+    const id = this.scene?.followDroneId;
+    const aircraft = id ? this.aircraft.get(aircraftKey(id)) : undefined;
+    if (!id || !aircraft) { this.followed = undefined; return false; }
+    const C = this.cesium;
+    const { camera, scene } = this.viewer!;
+    const position = this.cartesian(aircraft.pose);
+    const previous = this.followed;
+    if (previous?.id !== id) {
+      camera.cancelFlight();
+      const range = this.mode === '2d' ? camera.getMagnitude() : C.Cartesian3.distance(camera.positionWC, position);
+      camera.viewBoundingSphere(new C.BoundingSphere(position, 1), new C.HeadingPitchRange(
+        camera.heading, Math.min(camera.pitch, -.15), Math.max(12, Math.min(range, maximumZoomDistance)),
+      ));
+      camera.lookAtTransform(C.Matrix4.IDENTITY);
+    } else {
+      if (C.Cartesian3.equals(previous.position, position)) return false;
+      if (this.mode === '3d') {
+        const delta = C.Cartesian3.subtract(position, previous.position, new C.Cartesian3());
+        C.Cartesian3.add(camera.position, camera.worldToCameraCoordinatesVector(delta), camera.position);
+      } else {
+        const project = (point: Cartesian3) => scene.mapProjection.project(C.Cartographic.fromCartesian(point));
+        const current = project(position), old = project(previous.position);
+        camera.position.x += current.x - old.x;
+        camera.position.y += current.y - old.y;
+      }
+    }
+    this.followed = { id, position };
+    return true;
+  }
+
   private mark(id: string, options: Entity.ConstructorOptions) {
     const previous = this.entities.get(id);
     if (previous) {
@@ -366,39 +551,38 @@ export class CesiumMapEngine implements IMapEngine {
     }
     this.entities.set(id, this.viewer!.entities.add({ id, ...options }));
   }
-  private updateModel(id: string, position: Cartesian3, yaw: number, online: boolean) {
-    if (this.modelFailures.has(id)) return;
+  private modelMatrix(pose: PointENU) {
     const C = this.cesium;
-    const matrix = C.Transforms.headingPitchRollToFixedFrame(position, new C.HeadingPitchRoll(-yaw, 0, 0));
-    // 该 glTF 的 Z 向机头对应 Cesium 本地 X；X 向宽度对应本地 Y。
-    C.Matrix4.multiplyByScale(matrix, new C.Cartesian3(
-      DRONE_FOOTPRINT_M / modelLengthMeters, DRONE_FOOTPRINT_M / modelWidthMeters,
-      DRONE_FOOTPRINT_M / modelWidthMeters,
-    ), matrix);
-    let model = this.models.get(id);
-    if (!model) {
-      try {
-        model = C.Model.fromGltf({ id, url: modelUrl, modelMatrix: matrix, minimumPixelSize: 0 });
-        this.models.set(id, model);
-        this.viewer!.scene.primitives.add(model);
-        const current = model;
-        current.readyPromise.then(() => {
-          if (this.viewer && this.models.get(id) === current && this.scene) this.render(this.scene);
-        }, () => {
-          if (!this.viewer || this.models.get(id) !== current) return;
-          this.modelFailures.add(id);
-          this.models.delete(id);
-          this.viewer.scene.primitives.remove(current);
-          if (this.scene) this.render(this.scene);
-        });
-      } catch {
-        this.modelFailures.add(id);
-        return;
-      }
+    const rotation = C.Matrix3.fromRotationZ(pose.yaw ?? 0);
+    const local = C.Matrix4.fromRotationTranslation(rotation, new C.Cartesian3(pose.x, pose.y, pose.z));
+    const matrix = C.Matrix4.multiply(this.enuFrame, local, new C.Matrix4());
+    // glTF 的 X/Z 机体外廓归一至 30 cm，Y 向起落架底面转换到 Cesium 局部 Z 后对齐 ENU 零高。
+    const widthScale = DRONE_FOOTPRINT_M / modelWidthMeters;
+    C.Matrix4.multiplyByScale(matrix, new C.Cartesian3(DRONE_FOOTPRINT_M / modelLengthMeters, widthScale, widthScale), matrix);
+    return C.Matrix4.multiplyByTranslation(matrix, new C.Cartesian3(0, 0, -modelSkidBottom), matrix);
+  }
+
+  private createModel(id: string) {
+    if (this.modelFailures.has(id)) return;
+    let model: Model;
+    try {
+      model = this.cesium.Model.fromGltf({ id, url: modelUrl, minimumPixelSize: 0 });
+      this.viewer!.scene.primitives.add(model);
+      this.models.set(id, model);
+    } catch {
+      this.modelFailures.add(id);
+      return;
     }
-    model.modelMatrix = matrix;
-    model.show = online && this.mode === '3d';
-    return online ? model : undefined;
+    model.readyPromise.then(() => {
+      if (this.viewer && this.models.get(id) === model && this.scene) this.render(this.scene);
+    }, () => {
+      if (!this.viewer || this.models.get(id) !== model) return;
+      this.modelFailures.add(id);
+      this.models.delete(id);
+      this.viewer.scene.primitives.remove(model);
+      if (this.scene) this.render(this.scene);
+    });
+    return model;
   }
   private labelPlate(id: string, text: string) {
     const cached = this.labelImages.get(id);
@@ -419,6 +603,7 @@ export class CesiumMapEngine implements IMapEngine {
     return canvas;
   }
   private preventMenu = (event: MouseEvent) => event.preventDefault();
+  private interruptFlight = () => this.viewer?.camera.cancelFlight();
   private installHandlers() {
     const C = this.cesium, handler = this.events!, viewer = this.viewer!, callbacks = this.callbacks!;
     handler.setInputAction(({ position }: { position: Cartesian2 }) => {

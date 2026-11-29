@@ -3,6 +3,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SKILLS = ("TAKEOFF", "GOTO", "HOVER", "RTL", "LAND")
+DROP_PAYLOAD = "DROP_PAYLOAD"
+CARGO_DROPPER = "cargo_dropper"
 CACHE_LIMIT = 200
 Status = Literal["RUNNING", "SUCCEEDED", "FAILED", "PREEMPTED"]
 StopMode = Literal["HOVER", "RTL"]
@@ -16,12 +18,22 @@ class Takeoff(Params):
     altitude: float = Field(gt=0)
 
 
-class Goto(Params):
+class Waypoint(Params):
     x: float
     y: float
     z: float = Field(ge=0)
     yaw: float | None = None
+
+
+class Goto(Waypoint):
     speed: float = Field(default=4.0, gt=0)
+
+
+class DropPayload(Params):
+    point: Waypoint
+    duration: float = Field(default=1.0, ge=0)
+    speed: float = Field(default=4.0, gt=0)
+    payload_name: str = CARGO_DROPPER
 
 
 class Hover(Params):

@@ -2,6 +2,7 @@ from math import dist
 from typing import Any
 
 import numpy as np
+import pybullet as p
 import pytest
 from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel
@@ -103,5 +104,66 @@ def test_camera_captures_at_most_one_frame_per_tick_and_encodes_on_demand(
         assert first.depth_jpeg.startswith(b"\xff\xd8")
         assert first.rgb_jpeg is first.rgb_jpeg
         assert sizes == [(120, 160, 3), (120, 160)]
+    finally:
+        fleet.close()
+
+
+def test_native_drop_payload_holds_and_cancels_on_physics_ticks() -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    drone_id = "uav_1"
+    drone = fleet.drones[drone_id]
+    params = {"point": {"x": 2, "y": 1, "z": 1.2, "yaw": 0.3}, "duration": 0.4}
+
+    def execute(cmd: str, request: dict[str, Any] = params) -> dict[str, Any]:
+        return fleet.execute(drone_id, cmd, "DROP_PAYLOAD", request)
+
+    try:
+        assert "DROP_PAYLOAD" not in drone.state()["capabilities"]
+        assert execute("missing")["status"] == "FAILED"
+        assert "cargo_dropper" in fleet.query(drone_id, "missing")["error"]
+        state = fleet.configure_drone(drone_id, DroneConfiguration(payloads=["cargo_dropper"]))
+        assert "DROP_PAYLOAD" in state["capabilities"]
+        for cmd, target in [("outside", {"x": 99, "y": 0, "z": 1}), ("too-high", {"x": 2, "y": 1, "z": 99})]:
+            assert execute(cmd, {"point": target})["status"] == "FAILED"
+        assert execute("drop")["status"] == "RUNNING"
+        assert execute("drop", {})["status"] == "RUNNING"
+        first_hold = None
+        previous = 0.0
+        for _ in range(8 * CONTROL_HZ):
+            fleet.step()
+            result = fleet.query(drone_id, "drop")
+            assert result["progress"] >= previous
+            previous = result["progress"]
+            if first_hold is None and 0.5 <= previous < 1:
+                first_hold = fleet.sim_time
+            if result["status"] != "RUNNING":
+                break
+        assert result["status"] == "SUCCEEDED", result
+        assert first_hold is not None and fleet.sim_time - first_hold >= 0.4
+        assert result["result"]["dropped"] is True and result["result"]["payload_name"] == "cargo_dropper"
+        assert result["result"]["drop_pose"] == pytest.approx(params["point"], abs=0.12)
+        assert execute("drop", {}) == result
+
+        assert execute("cancel", {**params, "duration": 3})["status"] == "RUNNING"
+        for _ in range(CONTROL_HZ):
+            fleet.step()
+        assert fleet.query(drone_id, "cancel")["progress"] > 0.5
+        assert fleet.cancel(drone_id, "cancel") == {"cancelled": True, "drone_status": "HOVERING"}
+        assert drone.motion is None and drone.hold == drone.position
+        assert p.getBaseVelocity(drone.body, physicsClientId=fleet.client) == ((0, 0, 0), (0, 0, 0))
+        cancelled = fleet.query(drone_id, "cancel")
+        assert cancelled["status"] == "PREEMPTED" and "dropped" not in cancelled["result"]
+
+        assert execute("emergency")["status"] == "RUNNING"
+        assert fleet.emergency_stop(drone_id, "HOVER") == {"accepted": True}
+        assert fleet.query(drone_id, "emergency")["status"] == "PREEMPTED"
+
+        assert execute("collision", {"point": {"x": 4, "y": 4.2, "z": 1.2}})["status"] == "RUNNING"
+        for _ in range(8 * CONTROL_HZ):
+            fleet.step()
+            collision = fleet.query(drone_id, "collision")
+            if collision["status"] != "RUNNING":
+                break
+        assert (collision["status"], collision["error"]) == ("FAILED", "碰撞")
     finally:
         fleet.close()

@@ -1,4 +1,4 @@
-import type { Config, Drone, ExternalMap, FleetTransform, Frame, Issue, MissionRequest, PlanGraph, PluginGroups, RecoveryAction, RunState, Validation } from '../types';
+import type { Config, ConnectRequest, Drone, DroneCameraInfo, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, MissionStatus, PluginGroups, RecoveryAction, Validation } from '../types';
 import { readableMessage } from '../utils/labels';
 
 export class ApiError extends Error {
@@ -44,24 +44,27 @@ export const api = {
     return request<PluginGroups>('/plugins' + (params.size ? '?' + params : ''), undefined, signal);
   },
   drones: () => request<Drone[]>('/drones'),
+  healthz: () => request<Health>('/healthz'),
+  cameraInfo: (id: string, signal: AbortSignal) =>
+    request<DroneCameraInfo>('/drones/' + encodeURIComponent(id) + '/camera/info', undefined, signal),
   async cameraFrame(id: string, kind: 'rgb' | 'depth', signal: AbortSignal): Promise<Blob | null> {
     const response = await fetch('/api/drones/' + encodeURIComponent(id) + '/camera/' + kind, { signal, cache: 'no-store' });
     if (response.status === 404) return null;
     if (!response.ok) throw new ApiError('暂时无法读取机载相机画面。');
     return response.blob();
   },
-  connect: (body: Config) => request<Drone[]>('/drones/connect', body),
+  connect: (body: ConnectRequest) => request<Drone[]>('/drones/connect', body),
   recoverDrone: (id: string, action: RecoveryAction) =>
     request<{ drone_id: string; action: RecoveryAction }>('/drones/' + encodeURIComponent(id) + '/recover', { action }),
   maps: () => request<ExternalMap[]>('/maps'),
   activeMap: () => request<ExternalMap | null>('/maps/active'),
   importMap: (body: unknown, name?: string) => request<ExternalMap>('/maps/import' + (name ? '?name=' + encodeURIComponent(name) : ''), body),
   importMapFromSim: () => request<ExternalMap>('/maps/import_from_sim', {}),
-  activateMap: (id: string, transform: FleetTransform) =>
-    request<ExternalMap>('/maps/' + encodeURIComponent(id) + '/activate', { fleet_transform: transform }),
+  activateMap: (id: string, transform?: FleetTransform) =>
+    request<ExternalMap>('/maps/' + encodeURIComponent(id) + '/activate', transform ? { fleet_transform: transform } : {}),
   validate: (body: MissionRequest) => request<Validation>('/missions/validate', body),
   start: (body: MissionRequest) => request<{ run_id: string }>('/missions/start', body),
-  status: (id: string) => request<RunState & { active_graph: PlanGraph | null }>(mission(id)),
+  status: (id: string) => request<MissionStatus>(mission(id)),
   stop: (id: string, mode: 'HOVER' | 'RTL') => request<{ run_id: string }>(mission(id) + '/stop', { mode }),
   inject: (id: string, event_type: 'TARGET_DETECTED' | 'NEW_TASK_ITEM', payload: Config) =>
     request<{ published: boolean }>(mission(id) + '/inject_event', { event_type, trigger_replan: true, payload }),

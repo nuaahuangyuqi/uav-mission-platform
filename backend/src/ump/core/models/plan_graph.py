@@ -16,6 +16,7 @@ class PlanNode(BaseModel):
     item_id: str | None = None
     depends_on: list[str] = Field(default_factory=list)
     loop_target_node_id: str | None = None
+    repeat_in_loop: bool = True
     status: NodeStatus = "PENDING"
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
 
@@ -31,3 +32,4 @@ class GraphPatch(BaseModel):
     cancel_drone_ids: list[str] = Field(default_factory=list)
     remove_node_ids: list[str] = Field(default_factory=list)
     upsert_nodes: list[PlanNode] = Field(default_factory=list)
+    loop_target_updates: dict[str, str | None] = Field(default_factory=dict)

@@ -19,6 +19,9 @@ class SearchConfig(BaseModel):
     required_payloads: list[str] = Field(
         default_factory=list, title="所需载荷", description="填入机群上报的载荷标识，例如 camera（相机）。可留空。"
     )
+    continuous: bool = Field(
+        default=False, title="持续循环巡逻", description="开启后任务链首尾相接持续执行，直到急停或低电返航。"
+    )
 
 
 class SearchAndInspect(TaskPlugin):
@@ -52,17 +55,19 @@ class SearchAndInspect(TaskPlugin):
         skills = {"area": "PATROL_AREA", "point": "INSPECT_POINT"}
         for index, item in enumerate(compiled):
             metadata = item.metadata.copy()
-            if item.kind in skills:
+            native = metadata.get("native_skill")
+            skill = native if isinstance(native, str) and native else skills.get(item.kind)
+            if skill:
                 names = metadata.get("required_skills", [])
                 if isinstance(names, (list, tuple)) and all(isinstance(name, str) for name in names):
-                    metadata["required_skills"] = list(dict.fromkeys([*names, skills[item.kind]]))
+                    metadata["required_skills"] = list(dict.fromkeys([*names, skill]))
             compiled[index] = item.model_copy(deep=True, update={
                 "required_payloads": list(dict.fromkeys([*options.required_payloads, *item.required_payloads])),
                 "metadata": metadata,
             })
         return MissionIR(
             mission_id=uuid4().hex, task_plugin_id="search_and_inspect", frame=frame,
-            items=compiled, assigned_drone_ids=drone_ids,
+            items=compiled, assigned_drone_ids=drone_ids, is_continuous=options.continuous,
             custom_params={"min_target_confidence": options.min_target_confidence},
         )
 

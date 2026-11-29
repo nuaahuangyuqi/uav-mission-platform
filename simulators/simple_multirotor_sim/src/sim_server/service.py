@@ -41,8 +41,11 @@ async def advance_fleet(fleet: Fleet) -> None:
         previous = current
 
 
-def create_app(positions: dict[str, Position], time_scale: float) -> FastAPI:
-    fleet = Fleet(positions, time_scale)
+def create_app(
+    positions: dict[str, Position], time_scale: float, *,
+    geofence_bounds: tuple[float, float, float, float] | None = None, max_altitude: float | None = None,
+) -> FastAPI:
+    fleet = Fleet(positions, time_scale, geofence_bounds=geofence_bounds, max_altitude=max_altitude)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

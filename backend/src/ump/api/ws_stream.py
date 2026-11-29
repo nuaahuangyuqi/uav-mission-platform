@@ -40,27 +40,25 @@ async def mission_stream(socket: WebSocket, run_id: str) -> None:
 
     version: int | None = None
     log_key = None
-    routes: dict[str, list[dict[str, Any]]] = {}
+    scheduler = run.scheduler
     with platform.bus.subscribe() as events:
         disconnect = asyncio.create_task(socket.receive())
         get_event = asyncio.create_task(events.get())
         try:
             while True:
-                world = await run.scheduler.world_store.snapshot()
-                state = run.status(run_id)
-                graph = state.active_graph
+                world = await scheduler.world_store.snapshot()
                 await send("world_snapshot", world.model_dump(mode="json"))
-                if graph is not None:
-                    if graph.version != version:
-                        routes = _waypoints(run, graph, world)
-                        version = graph.version
-                    await send("plan_graph", graph.model_dump(mode="json") | {"waypoints": routes})
-                current_key = (state.state, state.failure_reason, run.task.done())
+                if scheduler.graph_version != version and (graph := scheduler.active_graph) is not None:
+                    version = graph.version
+                    await send("plan_graph", graph.model_dump(mode="json") | {"waypoints": _waypoints(run, graph, world)})
+                current_key = (scheduler.state, scheduler.failure_reason, run.task.done())
                 if current_key != log_key:
                     log_key = current_key
+                    state, reason, finished = current_key
+                    validation = scheduler.last_validation
                     await send("log", {
-                        "state": state.state, "failure_reason": state.failure_reason, "finished": run.task.done(),
-                        "validation": state.validation.model_dump(mode="json") if state.validation else None,
+                        "state": state, "failure_reason": reason, "finished": finished,
+                        "validation": validation.model_dump(mode="json") if validation else None,
                     })
 
                 deadline = asyncio.get_running_loop().time() + SNAPSHOT_INTERVAL

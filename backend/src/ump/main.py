@@ -4,58 +4,67 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from ump.api import events_api, missions_api, plugins_api, ws_stream
-from ump.core.clock import SimClock
+from ump.core.clock import ClockProvider, MonotonicClock, SimClock
 from ump.core.event_bus import EventBus
 from ump.core.models import ExternalMap, FleetTransform, FrameConfig, WorldKB, parse_external_map
 from ump.core.recorder import ExperimentRecorder
 from ump.core.registry import PluginRegistry
-from ump.core.scheduler import SchedulerState
+from ump.core.scheduler import TERMINAL_STATES, SchedulerState
+from ump.core.storage import DroneConnection, PlatformStorage, RunSummary
 from ump.core.validator import Validator
 from ump.core.world_store import WorldStore
 from ump.interfaces import DronePlugin
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[3]
+MAX_RETAINED_RUNS = 50
 
 
 def env_csv(key: str, default: str) -> list[str]:
     return list(dict.fromkeys(part.strip() for part in os.getenv(key, default).split(",") if part.strip()))
 
 
-@dataclass
-class _DroneConnection:
-    plugin_id: str
-    config: dict[str, Any]
-
-
 class Platform:
     def __init__(self) -> None:
-        self.clock = SimClock(extrapolate=True)
+        clock_mode = os.getenv("UMP_CLOCK_MODE", "sim")
+        self.clock: ClockProvider
+        if clock_mode == "sim":
+            self.clock = SimClock(extrapolate=True)
+        elif clock_mode == "realtime":
+            self.clock = MonotonicClock()
+        else:
+            raise ValueError("UMP_CLOCK_MODE 须为 sim 或 realtime")
+        self.clock_mode: Literal["sim", "realtime"] = clock_mode
         self.world = WorldStore(self.clock)
         self.bus = EventBus(self.clock)
         self.registry = PluginRegistry()
-        self.registry.scan(os.getenv("UMP_PLUGINS_DIR", str(ROOT / "plugins")))
+        self.registry.scan(os.getenv("UMP_PLUGINS_DIR", str(ROOT / "plugins")), strict=False)
         self.validator = Validator(self.registry)
         self.experiments_dir = Path(os.getenv("UMP_EXPERIMENTS_DIR", str(ROOT / "experiments")))
         self.recorder = self.new_recorder()
         self.drones: dict[str, DronePlugin] = {}
-        self.connections: dict[str, _DroneConnection] = {}
+        self.connections: dict[str, DroneConnection] = {}
         self.runs: dict[str, missions_api.MissionRun] = {}
         self.active_run_id: str | None = None
         self.frame = FrameConfig()
-        self._connected_frame = self.frame
         self.maps: dict[str, ExternalMap] = {}
         self.active_map_id: str | None = None
+        self.storage = PlatformStorage(os.getenv("UMP_DB_PATH", str(self.experiments_dir / "platform_state.db")))
+        for external_map, active, transform in self.storage.load_maps():
+            self.maps[external_map.map_id] = external_map
+            if active:
+                self.frame = self._map_frame(external_map, transform)
+                self.active_map_id = external_map.map_id
         self._load_maps()
+        self._connected_frame = self._adapter_frame(self.frame)
         self.lock = asyncio.Lock()
         for entry in self.registry.by_category("skill"):
             bind_clock = getattr(entry.plugin, "bind_clock", None)
@@ -101,25 +110,47 @@ class Platform:
 
         default_url = base_url or os.getenv("UMP_SIM_BASE_URL", "http://127.0.0.1:9200")
         default_plugin = plugin_id or os.getenv("UMP_SIM_PLUGIN_ID", "sim_drone_adapter")
-        requested: dict[str, _DroneConnection] = {}
+        requested: dict[str, DroneConnection] = {}
         for spec in drones:
             previous = self.connections.get(spec.drone_id)
             selected = spec.plugin_id or plugin_id or (previous.plugin_id if previous else default_plugin)
             config = dict(previous.config) if previous is not None and previous.plugin_id == selected else {}
             config.update(spec.config)
             config["drone_id"] = spec.drone_id
-            config["base_url"] = spec.base_url or base_url or config.get("base_url") or default_url
+            entry = self.registry.get(selected)
+            if not isinstance(entry.plugin, DronePlugin):
+                raise ValueError(f"{selected} 不是无人机插件")
+            if spec.base_url is not None or base_url is not None or "base_url" in config:
+                config["base_url"] = spec.base_url or base_url or config.get("base_url") or default_url
+            elif "base_url" in entry.plugin.get_config_model().model_fields:
+                config["base_url"] = default_url
             if spec.initial_pose is not None:
                 config["initial_pose"] = spec.initial_pose
             if spec.payloads is not None:
                 config["payloads"] = spec.payloads
-            requested[spec.drone_id] = _DroneConnection(selected, config)
+            requested[spec.drone_id] = DroneConnection(selected, config)
         connections = requested if replace else self.connections | requested
-        previous_frame = self.frame
+        frame_changed = frame is not None and frame != self.frame
         await self._replace_connections(connections, frame or self.frame, self.world, force=set(requested))
-        if frame is not None and frame != previous_frame:
+        self.storage.save_connections(
+            {key: self.connections[key] for key in requested}, replace=replace, clear_active_map=frame_changed,
+        )
+        if frame is not None and frame_changed:
             self.frame = frame.model_copy(deep=True)
             self.active_map_id = None
+
+    async def auto_connect_drones(self) -> None:
+        saved = self.storage.load_connections()
+        if not saved:
+            await self.connect_drones()
+            return
+        for drone_id, connection in saved.items():
+            try:
+                await self.connect_drones(drones=[plugins_api.DroneConnectSpec(
+                    drone_id=drone_id, plugin_id=connection.plugin_id, config=connection.config,
+                )])
+            except (OSError, KeyError, ValueError, RuntimeError) as exc:
+                logger.warning("无人机 %s 自动重连失败：%s", drone_id, exc)
 
     @staticmethod
     def default_drone_ids() -> list[str]:
@@ -129,6 +160,7 @@ class Platform:
         directory = os.getenv("UMP_MAPS_DIR")
         if not directory or not Path(directory).is_dir():
             return
+        persisted_ids = set(self.maps)
         for path in sorted(Path(directory).iterdir()):
             if not path.is_file() or path.suffix.lower() not in {".json", ".geojson"}:
                 continue
@@ -139,7 +171,9 @@ class Platform:
                 properties = data.get("properties")
                 if "map_id" not in data and not (isinstance(properties, dict) and properties.get("map_id")):
                     data["map_id"] = path.stem
-                self.import_map(data)
+                external_map = parse_external_map(data)
+                if external_map.map_id not in persisted_ids:
+                    self.maps[external_map.map_id] = external_map
             except (OSError, ValueError) as exc:
                 logger.warning("地图 %s 导入失败：%s", path, exc)
 
@@ -149,17 +183,34 @@ class Platform:
         external_map = parse_external_map(data, map_id=map_id, name=name)
         if external_map.map_id == self.active_map_id:
             raise ValueError("活动地图正在使用，请用新的 map_id 导入")
+        self.storage.save_map(external_map, data)
         self.maps[external_map.map_id] = external_map
         return external_map
 
     async def activate_map(self, map_id: str, fleet_transform: FleetTransform | None = None) -> ExternalMap:
-        external_map = self.maps[map_id]
-        frame = external_map.frame
-        if fleet_transform is not None:
-            frame = frame.model_copy(update={"fleet_transform": fleet_transform, "mocap_transform": fleet_transform})
+        return await self._activate_map(self.maps[map_id], fleet_transform)
+
+    async def activate_imported_map(self, external_map: ExternalMap, data: dict[str, Any]) -> ExternalMap:
+        if external_map.map_id == self.active_map_id:
+            raise ValueError("活动地图正在使用，请用新的 map_id 导入")
+        return await self._activate_map(external_map, None, data=data)
+
+    @staticmethod
+    def _map_frame(external_map: ExternalMap, transform: FleetTransform | None) -> FrameConfig:
+        frame = external_map.frame.model_copy(deep=True)
+        if transform is not None:
+            frame.fleet_transform = frame.mocap_transform = transform
+        return frame
+
+    async def _activate_map(
+        self, external_map: ExternalMap, transform: FleetTransform | None, *, data: dict[str, Any] | None = None,
+    ) -> ExternalMap:
+        frame = self._map_frame(external_map, transform)
         await self._replace_connections(self.connections, frame, self.world, force=set())
-        self.frame = frame.model_copy(deep=True)
-        self.active_map_id = map_id
+        self.storage.activate_map(external_map, frame.fleet_transform, data=data)
+        self.maps[external_map.map_id] = external_map
+        self.frame = frame
+        self.active_map_id = external_map.map_id
         return external_map.model_copy(update={"frame": self.frame})
 
     async def world_in_frame(self, frame: FrameConfig) -> WorldKB:
@@ -191,7 +242,7 @@ class Platform:
         bind(clock=self.clock, world_store=world)
 
     async def _replace_connections(
-        self, connections: dict[str, _DroneConnection], frame: FrameConfig, world: WorldStore,
+        self, connections: dict[str, DroneConnection], frame: FrameConfig, world: WorldStore,
         *, force: set[str],
     ) -> None:
         adapter_frame = self._adapter_frame(frame)
@@ -246,7 +297,7 @@ class Platform:
                 await world.update_telemetry(state, received_at=state.last_heartbeat_ts)
         # 起飞点只在显式配置时下发，地图重对齐和隐式重连沿用仿真器中的 home。
         self.connections = {
-            key: _DroneConnection(connection.plugin_id, {
+            key: DroneConnection(connection.plugin_id, {
                 name: value for name, value in connection.config.items() if name != "initial_pose"
             }) for key, connection in connections.items()
         }
@@ -257,10 +308,23 @@ class Platform:
     async def _disconnect(drones: dict[str, DronePlugin]) -> None:
         await asyncio.gather(*(adapter.disconnect() for adapter in drones.values()))
 
-    @staticmethod
-    def report_completion(task: asyncio.Task[SchedulerState]) -> None:
-        if not task.cancelled() and (error := task.exception()) is not None:
+    def report_completion(self, run_id: str, task: asyncio.Task[SchedulerState]) -> None:
+        error = None if task.cancelled() else task.exception()
+        if error is not None:
             logger.error("任务后台执行出错", exc_info=error)
+        run = self.runs[run_id]
+        state, reason = run.scheduler.state, run.scheduler.failure_reason
+        if state not in TERMINAL_STATES:
+            state, reason = "ABORTED", reason or (str(error) if error is not None else "调度中止")
+        self.storage.save_run(RunSummary(
+            run_id, state, run.mission.assigned_drone_ids, reason, run.started_at, self.clock.now(),
+        ))
+        finished = [key for key, entry in self.runs.items() if entry.task.done()]
+        # 先落盘再淘汰，已经打开的 WS 仍持有自己的运行对象。
+        for key in finished[:max(0, len(finished) - MAX_RETAINED_RUNS)]:
+            del self.runs[key]
+            if key == self.active_run_id:
+                self.active_run_id = None
 
     async def close(self) -> None:
         try:
@@ -272,7 +336,10 @@ class Platform:
                     run.task.cancel()
                     await asyncio.wait([run.task])
         finally:
-            await self._disconnect(self.drones)
+            try:
+                await self._disconnect(self.drones)
+            finally:
+                self.storage.close()
 
 
 @asynccontextmanager
@@ -282,8 +349,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         if os.getenv("UMP_AUTO_CONNECT_SIM", "1").strip().lower() not in {"0", "false", "no", "off"}:
             try:
-                await platform.connect_drones()
-            except (OSError, KeyError, ValueError) as exc:
+                await platform.auto_connect_drones()
+            except (OSError, KeyError, ValueError, RuntimeError) as exc:
                 logger.warning("仿真机群自动连接失败，可稍后重新连接：%s", exc)
         yield
     finally:

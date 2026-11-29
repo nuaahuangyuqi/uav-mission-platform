@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @asynccontextmanager
 async def simulator(
-    time_scale: float, directory: Path,
+    time_scale: float, directory: Path, *, options: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[str, subprocess.Popen[bytes]]]:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -39,7 +39,7 @@ async def simulator(
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             [sys.executable, "-m", "sim_server", "--port", str(port), "--time-scale", str(time_scale),
-             "--initial-positions", '{"uav_2":[8,0,0]}'],
+             "--initial-positions", '{"uav_2":[8,0,0]}', *options],
             cwd=directory, stdout=log, stderr=subprocess.STDOUT,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )

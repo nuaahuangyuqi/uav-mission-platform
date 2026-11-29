@@ -21,14 +21,16 @@ export default function FloatingPanel({ title, icon, dock, panel, safeTop, onCha
   function move(event: PointerEvent<HTMLElement>) {
     if (!drag.current || !ref.current) return;
     const { width, height } = ref.current.getBoundingClientRect();
+    const bounds = ref.current.parentElement!.getBoundingClientRect();
     onChange({
-      x: limit(event.clientX - drag.current.dx, 8, innerWidth - width - 8),
-      y: limit(event.clientY - drag.current.dy, safeTop, innerHeight - height - 36),
+      x: limit(event.clientX - bounds.left - drag.current.dx, 8, bounds.width - width - 8),
+      y: limit(event.clientY - bounds.top - drag.current.dy, safeTop, bounds.height - height - 36),
     });
   }
+  const workspace = ref.current?.parentElement;
   const position = panel.x === undefined ? {} : {
-    left: limit(panel.x, 8, innerWidth - (ref.current?.offsetWidth ?? 300) - 8),
-    top: limit(panel.y ?? safeTop, safeTop, innerHeight - (ref.current?.offsetHeight ?? 45) - 36),
+    left: limit(panel.x, 8, (workspace?.clientWidth ?? innerWidth) - (ref.current?.offsetWidth ?? 300) - 8),
+    top: limit(panel.y ?? safeTop, safeTop, (workspace?.clientHeight ?? innerHeight) - (ref.current?.offsetHeight ?? 45) - 36),
     right: 'auto', bottom: 'auto', transform: 'none',
   };
   return <section ref={ref} className={'floating-panel dock-' + dock + (panel.folded ? ' folded' : '')}

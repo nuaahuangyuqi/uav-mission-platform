@@ -51,6 +51,7 @@ class MissionRun:
     scheduler: PlanScheduler
     mission: MissionIR
     task: asyncio.Task[SchedulerState]
+    started_at: float
 
     def status(self, run_id: str) -> RunStatus:
         return RunStatus(
@@ -206,19 +207,28 @@ async def start_mission(request: Request, body: MissionRequest) -> dict[str, str
             recorder=platform.recorder if not platform.runs else platform.new_recorder(),
             monitors=compiled.monitors, task_plugin=compiled.task_plugin,
         )
+        started_at = platform.clock.now()
         task = asyncio.create_task(
             scheduler.run(compiled.mission, compiled.planner, compiled.config, run_id=run_id),
             name=f"mission-{run_id}",
         )
-        task.add_done_callback(platform.report_completion)
-        platform.runs[run_id] = MissionRun(scheduler, compiled.mission, task)
+        platform.runs[run_id] = MissionRun(scheduler, compiled.mission, task, started_at)
         platform.active_run_id = run_id
+        task.add_done_callback(lambda finished: platform.report_completion(run_id, finished))
         return {"run_id": run_id}
 
 
 @router.get("/{run_id}")
 async def get_status(request: Request, run_id: str) -> RunStatus:
-    return find_run(request, run_id).status(run_id)
+    platform = request.app.state.platform
+    if (run := platform.runs.get(run_id)) is not None:
+        return run.status(run_id)
+    if (summary := platform.storage.get_run(run_id)) is not None:
+        return RunStatus(
+            run_id=run_id, state=summary.state, failure_reason=summary.failure_reason,
+            active_graph=None, validation=None,
+        )
+    raise HTTPException(404, "任务运行不存在")
 
 
 @router.post("/{run_id}/stop", status_code=202)

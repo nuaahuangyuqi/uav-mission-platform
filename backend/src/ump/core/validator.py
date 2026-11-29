@@ -74,8 +74,16 @@ class Validator:
         )
         payloads = set()
         skills = set(required_skills)
+        item_requirements = []
         for item in mission.items:
-            _add_required_skills(item.metadata, item.item_id, skills, result)
+            item_skills: set[str] = set()
+            _add_required_skills(item.metadata, item.item_id, item_skills, result)
+            value = item.metadata.get("native_skill")
+            native = value if isinstance(value, str) and value else None
+            if native:
+                item_skills.add(native)
+            item_requirements.append((item, item_skills, native))
+            skills.update(item_skills)
             payloads.update(item.required_payloads)
             _check_task_geometry(item, mission.frame, area, result)
         _add_required_skills(mission.custom_params, "custom_params", skills, result)
@@ -108,9 +116,23 @@ class Validator:
             result.add("NO_AVAILABLE_DRONES", "assigned_drone_ids", "当前机群无可执行任务的无人机")
         for payload in sorted(payloads - available_payloads):
             result.add("MISSING_PAYLOAD", payload, "机群没有挂载所需载荷")
-        for skill in sorted(skills):
-            if not any(skill in available for available in result.skill_mapping.values()):
-                result.add("MISSING_SKILL", skill, "机群无原生或可降级技能")
+        available_skills = set().union(*result.skill_mapping.values())
+        for skill in sorted(skills - available_skills):
+            result.add("MISSING_SKILL", skill, "机群无原生或可降级技能")
+        # 机群分别具备载荷和技能仍可能无法执行同一个任务项。
+        for item, item_skills, native in item_requirements:
+            required_payloads = set(item.required_payloads)
+            if not required_payloads and not item_skills:
+                continue
+            if required_payloads - available_payloads or item_skills - available_skills:
+                continue
+            if not any(
+                required_payloads.issubset(kb.drones[drone_id].payloads)
+                and item_skills.issubset(mapping)
+                and (native is None or mapping.get(native) == "native")
+                for drone_id, mapping in result.skill_mapping.items()
+            ):
+                result.add("NO_MATCHING_DRONE", item.item_id, "没有同一架无人机满足任务项的载荷与技能要求")
         return result
 
     def validate_operating_limits(
@@ -277,6 +299,7 @@ class Validator:
                 if (
                     node.node_type != "SKILL" or node.drone_id is None or target is None
                     or target.node_type != "SKILL" or target.drone_id != node.drone_id
+                    or not node.repeat_in_loop or not target.repeat_in_loop
                     or target.node_id != node_id and target.node_id not in ancestors[node_id]
                 ):
                     result.add("INVALID_LOOP_TARGET", node_id, "循环目标须为自身或同机的前置技能节点")

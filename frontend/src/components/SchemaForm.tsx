@@ -1,9 +1,9 @@
-import Form from '@rjsf/core';
+import Form, { getDefaultRegistry } from '@rjsf/core';
 import { useMemo } from 'react';
 import { customizeValidator } from '@rjsf/validator-ajv8';
 import { TranslatableString as Text } from '@rjsf/utils';
-import type { IconButtonProps, RJSFSchema, RJSFValidationError } from '@rjsf/utils';
-import type { Config, Plugin } from '../types';
+import type { FieldProps, IconButtonProps, RJSFSchema, RJSFValidationError } from '@rjsf/utils';
+import type { Config, Plugin, PointENU } from '../types';
 import { readableMessage } from '../utils/labels';
 
 const validator = customizeValidator<Config>();
@@ -51,6 +51,25 @@ function translateErrors(errors: RJSFValidationError[]): RJSFValidationError[] {
 
 export type GeometryField = { name: string; label: string; minItems: number; shape: 'polygon' | 'points' | 'point' };
 const isEnuSchema = (schema: RJSFSchema) => ['x', 'y', 'z'].every(axis => schema.properties?.[axis]);
+
+export type PickMapPoint = (label: string, apply: (point: PointENU) => void) => void;
+type PointFormContext = { pickMapPoint?: PickMapPoint };
+const DefaultObjectField = getDefaultRegistry<Config, RJSFSchema, PointFormContext>().fields.ObjectField;
+
+function MapPointField(props: FieldProps<Config, RJSFSchema, PointFormContext>) {
+  const { schema, readonly, disabled, formContext, formData, onChange } = props;
+  const pick = formContext?.pickMapPoint;
+  const label = schema.title ?? '位置';
+  return <>
+    {pick && !readonly && isEnuSchema(schema) && <button className="schema-map-point" type="button" disabled={disabled}
+      aria-label={'在地图上选择' + label} onClick={() => pick(label, ({ x, y, z }) => {
+        // 由当前 RJSF 字段回填，数组中的其他目标以及本项手填高度、航向保持原值。
+        onChange({ ...formData, x, y, z: typeof formData?.z === 'number' ? formData.z : z });
+      })}>在地图上选点</button>}
+    <DefaultObjectField {...props} />
+  </>;
+}
+const pointFields = { ObjectField: MapPointField };
 
 function resolve(schema: RJSFSchema, root: RJSFSchema): RJSFSchema {
   const ref = schema.$ref;
@@ -114,11 +133,12 @@ function adaptSchema(schema: RJSFSchema): RJSFSchema {
   return translated;
 }
 
-export default function SchemaForm({ plugin, value, onChange, idPrefix }: {
-  plugin: Plugin; value: Config; onChange: (value: Config) => void; idPrefix: string;
+export default function SchemaForm({ plugin, value, onChange, idPrefix, pickMapPoint }: {
+  plugin: Plugin; value: Config; onChange: (value: Config) => void; idPrefix: string; pickMapPoint?: PickMapPoint;
 }) {
   const schema = useMemo(() => adaptSchema(plugin.config_json_schema), [plugin.config_json_schema]);
-  return <Form<Config> key={plugin.id} schema={schema} validator={validator} idPrefix={idPrefix}
+  return <Form<Config, RJSFSchema, PointFormContext> key={plugin.id} schema={schema} validator={validator} idPrefix={idPrefix}
+    fields={pickMapPoint && pointFields} formContext={{ pickMapPoint }}
     templates={templates} translateString={translate} transformErrors={translateErrors} liveValidate onSubmit={() => {}}
     formData={value} onChange={event => onChange(event.formData ?? {})}
     uiSchema={{ 'ui:submitButtonOptions': { norender: true } }}

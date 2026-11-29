@@ -32,7 +32,6 @@ export default function MapSurface({ registry, engine, scene, callbacks, mode, b
       div.dataset.engine = engine;
       registry.switchTo(engine, div, {
         onFailure: recover,
-        onBasemapChange: (...args) => latest.current.onBasemapChange?.(...args),
         onMapClick: (...args) => latest.current.onMapClick(...args),
         onMapDblClick: () => latest.current.onMapDblClick(),
         onSelectEntity: (...args) => latest.current.onSelectEntity(...args),

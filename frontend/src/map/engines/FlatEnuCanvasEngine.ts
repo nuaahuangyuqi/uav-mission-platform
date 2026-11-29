@@ -1,6 +1,6 @@
 import { llaToEnu, enuToLla } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
-import { boundsPoints, DRONE_FOOTPRINT_M, gridStep, originOf, scaleInfo, sceneShapes } from '../scene';
+import { boundsPoints, DRONE_FOOTPRINT_M, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, EntitySelection } from '../types';
 
 const icon = (path: string) => { const image = new Image(); image.src = path; return image; };
@@ -16,6 +16,8 @@ export class FlatEnuCanvasEngine implements IMapEngine {
   private center = { ...origin };
   private zoom = 1.4;
   private grid = true;
+  private gridGeometry?: { signature: string; bounds: ReturnType<typeof siteGrid>; lines: Path2D; axes: Path2D };
+  private followed?: { id: string; pose: PointENU };
   private frame = 0;
   private moveAt = 0;
   private hits: { path: Path2D; selection: EntitySelection }[] = [];
@@ -42,6 +44,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     canvas.addEventListener('wheel', this.wheel, { passive: false });
     this.uav.onload = this.paint;
     this.target.onload = this.paint;
+    this.buildGrid();
     this.resize();
   }
 
@@ -53,9 +56,18 @@ export class FlatEnuCanvasEngine implements IMapEngine {
   }
 
   render(scene: MapSceneSnapshot) {
-    const first = !this.scene || originOf(this.scene) !== originOf(scene);
+    const first = !this.scene || JSON.stringify(originOf(this.scene)) !== JSON.stringify(originOf(scene));
     this.scene = scene;
+    this.buildGrid();
     if (first) this.fitScene();
+    const drone = scene.drones.find(drone => drone.drone_id === scene.followDroneId);
+    if (drone) {
+      if (!first && this.followed?.id === drone.drone_id) {
+        this.center.x += drone.pose.x - this.followed.pose.x;
+        this.center.y += drone.pose.y - this.followed.pose.y;
+      } else this.center = { ...drone.pose };
+      this.followed = { id: drone.drone_id, pose: drone.pose };
+    } else this.followed = undefined;
     this.paint();
   }
   setViewMode() { this.camera(); }
@@ -163,7 +175,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     const light = scene?.theme === 'light';
     ctx.fillStyle = light ? '#dce5f0' : '#0b1220';
     ctx.fillRect(0, 0, width, height);
-    if (this.grid) this.drawGrid(ctx, width, height, light);
+    if (this.grid) this.drawGrid(ctx, light);
     this.hits = [];
     if (!scene) return;
     for (const shape of sceneShapes(scene)) {
@@ -178,10 +190,10 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       }
       const selected = shape.selection?.id === scene.selection.id && shape.selection?.kind === scene.selection.kind;
       ctx.strokeStyle = selected ? '#f4fafc' : shape.color;
-      ctx.lineWidth = selected ? 3 : 1.8;
+      ctx.lineWidth = shape.width ?? (selected ? 3 : 1.8);
       ctx.setLineDash(shape.dash ? [6, 5] : []);
       if (shape.polygon || mapped.length === 1) {
-        ctx.fillStyle = shape.polygon ? shape.color + '32' : shape.color;
+        ctx.fillStyle = shape.polygon ? shape.color + Math.round(255 * (shape.opacity ?? .2)).toString(16).padStart(2, '0') : shape.color;
         ctx.fill(path);
       }
       if (!shape.fillOnly) ctx.stroke(path);
@@ -196,27 +208,37 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       scene.layers.labels ? [drone.drone_id, drone.battery_pct.toFixed(0) + '%', droneStatusLabel(drone)].join(' · ') : '',
       drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', this.uav, { kind: 'drone', id: drone.drone_id }, true);
   }
-  private drawGrid(ctx: CanvasRenderingContext2D, width: number, height: number, light: boolean) {
-    const tl = this.unproject(0, 0), br = this.unproject(width, height);
-    const step = gridStep(1 / this.zoom);
-    ctx.lineWidth = 1;
+  private buildGrid() {
+    const bounds = siteGrid(this.scene?.frame);
+    const signature = JSON.stringify([originOf(this.scene), bounds]);
+    if (this.gridGeometry?.signature === signature) return;
+    const { step, left, right, bottom, top } = bounds;
+    const lines = new Path2D(), axes = new Path2D();
+    for (let x = left; x <= right; x += step) if (x) { lines.moveTo(x, bottom); lines.lineTo(x, top); }
+    for (let y = bottom; y <= top; y += step) if (y) { lines.moveTo(left, y); lines.lineTo(right, y); }
+    axes.moveTo(left, 0); axes.lineTo(right, 0);
+    axes.moveTo(0, bottom); axes.lineTo(0, top);
+    this.gridGeometry = { signature, bounds, lines, axes };
+  }
+  private drawGrid(ctx: CanvasRenderingContext2D, light: boolean) {
+    const { bounds, lines, axes } = this.gridGeometry!;
+    const point = this.project(origin);
+    // 缩放和平移只改变绘制变换，两个 Path2D 始终保留米制坐标。
+    ctx.save();
+    ctx.translate(...point);
+    ctx.scale(this.zoom, -this.zoom);
+    ctx.lineWidth = 1 / this.zoom;
     ctx.strokeStyle = light ? '#a6bbd3' : '#1b2e45';
-    ctx.beginPath();
-    for (let x = Math.ceil(tl.x / step) * step; x < br.x; x += step) {
-      const [px] = this.project({ x, y: 0, z: 0 }); ctx.moveTo(px, 0); ctx.lineTo(px, height);
-    }
-    for (let y = Math.ceil(br.y / step) * step; y < tl.y; y += step) {
-      const [, py] = this.project({ x: 0, y, z: 0 }); ctx.moveTo(0, py); ctx.lineTo(width, py);
-    }
-    ctx.stroke();
-    const [x, y] = this.project(origin);
+    ctx.stroke(lines);
+    ctx.lineWidth = 1.5 / this.zoom;
     ctx.strokeStyle = light ? '#5e88ac' : '#3c7c95';
-    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
-    this.paintLabel(ctx, [x, y], '原点', '#58dff3', false);
-    ctx.fillStyle = light ? '#315b84' : '#5399ae';
-    ctx.font = '11px ui-monospace';
-    ctx.fillText('E', width - 30, y - 6);
-    ctx.fillText('N', x + 8, 84);
+    ctx.stroke(axes);
+    ctx.restore();
+    const color = light ? '#315b84' : '#77bdd1';
+    this.dot(ctx, point, color, 3);
+    this.paintLabel(ctx, point, '原点', color, false);
+    this.paintLabel(ctx, this.project({ x: bounds.right, y: 0, z: 0 }), 'E', color, false);
+    this.paintLabel(ctx, this.project({ x: 0, y: bounds.top, z: 0 }), 'N', color, false);
   }
   private dot(ctx: CanvasRenderingContext2D, point: [number, number], color: string, radius: number) {
     ctx.fillStyle = color; ctx.beginPath(); ctx.arc(...point, radius, 0, Math.PI * 2); ctx.fill();

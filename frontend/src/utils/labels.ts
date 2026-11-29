@@ -1,4 +1,4 @@
-import type { Drone, Issue } from '../types';
+import type { ClockMode, Drone, Issue } from '../types';
 
 const statusNames: Record<string, string> = {
   IDLE: '待命', PRECHECK: '任务预检', PLANNING: '生成计划', EXECUTING: '执行中',
@@ -14,12 +14,16 @@ const statusNames: Record<string, string> = {
 
 const skillNames: Record<string, string> = {
   TAKEOFF: '起飞', GOTO: '飞往航点', HOVER: '悬停', RTL: '返航', LAND: '降落',
-  SYNC_BARRIER: '同步等待',
 };
 
+export const online = (drone: Drone) => drone.status !== 'OFFLINE';
+export const nativeSkills = (drone: Drone) =>
+  [...new Set(drone.capabilities ?? [])].filter(capability => !Object.hasOwn(skillNames, capability));
+export const splitTags = (value: string) => [...new Set(value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
+export const clockLabel = (mode?: ClockMode) => mode === 'sim' ? '仿真时钟' : mode === 'realtime' ? '实时时钟' : '平台时钟';
 export const statusLabel = (value: string) => statusNames[value] ?? value;
 export const droneStatusLabel = (drone: Drone) => drone.manual_standby ? '待命（悬停）' : statusLabel(drone.status);
-export const skillLabel = (value: string) => skillNames[value] ?? value;
+export const skillLabel = (value: string) => value === 'SYNC_BARRIER' ? '同步等待' : skillNames[value] ?? value;
 export const capabilityLabel = (value: string) => ({ native: '原生支持', fallback: '可用基础动作执行' })[value] ?? value;
 export const sourceLabel = (value: string) => value === 'scheduler' ? '调度器'
   : value === 'operator' || value.startsWith('operator:') ? '操作员' : value;

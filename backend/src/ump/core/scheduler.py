@@ -105,6 +105,10 @@ class PlanScheduler:
     def active_graph(self) -> PlanGraph | None:
         return self._graph.model_copy(deep=True) if self._graph is not None else None
 
+    @property
+    def graph_version(self) -> int | None:
+        return self._graph.version if self._graph is not None else None
+
     async def run(
         self, mission: MissionIR, planner: PlannerPlugin, config: BaseModel, *, run_id: str | None = None
     ) -> SchedulerState:
@@ -401,6 +405,9 @@ class PlanScheduler:
                 node.progress = job.completed_steps / job.total_steps
                 await self._save_progress(job, node)
                 if job.completed_steps == job.total_steps:
+                    # 原生动作没有降级技能来回写完成项，由调度器统一登记。
+                    if job.skill is None and node.item_id is not None:
+                        await self.world_store.apply_delta(KBDelta(mark_items_completed=[node.item_id]))
                     await self._finish_execution(job)
                     await self._complete_node(node)
                 else:

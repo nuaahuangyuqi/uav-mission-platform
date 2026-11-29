@@ -1,12 +1,16 @@
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Run } from '../api/useRun';
 import type { DrawTool, EntitySelection, Layers } from '../map/types';
 import { layerNames } from '../map/types';
-import type { Drone, Frame, Obstacle, PointENU, SpatialTaskItem, Target, Validation } from '../types';
+import type { ClockMode, Drone, Frame, Issue, Obstacle, PlanNode, PointENU, RecoveryAction, SpatialTaskItem, Target, Validation } from '../types';
 import { enuToLla } from '../utils/geo';
-import { droneStatusLabel, skillLabel, statusLabel } from '../utils/labels';
+import { clockLabel, droneStatusLabel, online, skillLabel, statusLabel } from '../utils/labels';
 import { ValidationView } from './Dialogs';
 import Icon from './Icon';
+import DroneCapabilities from './DroneCapabilities';
+import TaskItemFields, { applyTaskFields, taskFields } from './TaskItemFields';
+import type { TaskChoices } from './TaskItemFields';
 
 export type SceneTab = 'entities' | 'layers' | 'draw';
 export type MonitorTab = 'fleet' | 'events' | 'details';
@@ -17,7 +21,6 @@ export const toolNames: Record<DrawTool, string> = {
 const itemNames: Record<SpatialTaskItem['kind'], string> = {
   area: '区域', corridor: '走廊', point: '任务点', depot: '站点', dynamic_target: '动态目标',
 };
-export const online = (drone: Drone) => drone.status !== 'OFFLINE';
 export function Badge({ state, label = statusLabel(state) }: { state: string; label?: string }) {
   return <span className={'badge state-' + state.toLowerCase()}>{label}</span>;
 }
@@ -31,7 +34,41 @@ type SceneProps = {
   obstacles: Obstacle[]; layers: Layers; changeLayer: (key: keyof Layers) => void; tool: DrawTool;
   drawInto: (tool: DrawTool) => void; selection: EntitySelection; select: (selection: EntitySelection, focus?: boolean) => void;
   updateItem: (id: string, change: Partial<SpatialTaskItem>) => void; removeItem: (id: string) => void; running: boolean;
+  choices: TaskChoices;
 };
+function ItemEditor({ item, existing, choices, running, update, remove }: {
+  item: SpatialTaskItem; existing: SpatialTaskItem[]; choices: TaskChoices; running: boolean;
+  update: (id: string, changes: Partial<SpatialTaskItem>) => void; remove: (id: string) => void;
+}) {
+  const [id, setId] = useState(item.item_id);
+  const [priority, setPriority] = useState(String(item.priority ?? 1));
+  const [fields, setFields] = useState(() => taskFields(item.geometry[0]?.z ?? 0, item));
+  const [error, setError] = useState('');
+  return <details className="item-edit">
+    <summary><b>{item.item_id}</b> <small>{itemNames[item.kind]}</small></summary>
+    <form onSubmit={event => {
+      event.preventDefault();
+      const nextId = id.trim();
+      try {
+        if (!nextId || existing.some(other => other !== item && other.item_id === nextId)) {
+          throw new Error('任务项 ID 须非空且不重复。');
+        }
+        const next = applyTaskFields({ ...item, item_id: nextId, priority: Number(priority) }, fields);
+        setId(nextId); setError(''); update(item.item_id, next);
+      } catch (reason) { setError(reason instanceof Error ? reason.message : '无法保存任务项。'); }
+    }}>
+      <fieldset disabled={running}>
+        <label className="field">任务项 ID<input required value={id} onChange={event => setId(event.target.value)} /></label>
+        <label className="field">优先级（≥2 为高优抢占）<input type="number" min={1} max={10} step={1} required
+          value={priority} onChange={event => setPriority(event.target.value)} /></label>
+        <TaskItemFields value={fields} change={setFields} choices={choices} />
+        {error && <p className="danger-text" role="alert">{error}</p>}
+        <div className="field-row"><button type="submit">保存任务项</button>
+          <button type="button" className="danger-text" onClick={() => remove(item.item_id)}>删除</button></div>
+      </fieldset>
+    </form>
+  </details>;
+}
 export function ScenePanel(p: SceneProps) {
   return <>
     <Tabs current={p.tab} set={p.setTab} options={ [['entities', '机队与实体'], ['layers', '图层'], ['draw', '标绘']] } />
@@ -65,34 +102,27 @@ export function ScenePanel(p: SceneProps) {
       <div className="tool-grid">{(Object.entries(toolNames) as [DrawTool, string][]).map(([key, label]) => <button key={key}
         className={p.tool === key ? 'selected' : ''} disabled={p.running && key !== 'select'} onClick={() => p.drawInto(key)}>{label}</button>)}</div>
       <p className="muted">单击采点。线和面双击完成，也可用地图上的完成按钮。</p>
-      {p.items.map(item => <div className="item-edit" key={item.item_id}>
-        <b>{item.item_id} <small>{itemNames[item.kind]}</small></b>
-        <label>优先级<input type="number" min={1} max={10} value={item.priority ?? 1} disabled={p.running}
-          onChange={event => { const n = event.target.valueAsNumber; if (n >= 1 && n <= 10) p.updateItem(item.item_id, { priority: n }); }} /></label>
-        <label>高度 (m)<input type="number" step=".5" value={item.geometry[0]?.z ?? 0} disabled={p.running}
-          onChange={event => { const z = event.target.valueAsNumber; if (Number.isFinite(z)) p.updateItem(item.item_id,
-            { geometry: item.geometry.map(point => ({ ...point, z })) }); }} /></label>
-        <button className="danger-text" disabled={p.running} onClick={() => p.removeItem(item.item_id)}>删除</button>
-      </div>)}
+      {p.items.map(item => <ItemEditor key={item.item_id} item={item} existing={p.items} choices={p.choices} running={p.running}
+        update={p.updateItem} remove={p.removeItem} />)}
     </div>}
   </>;
 }
 
 export type Detail = { title: string; point?: PointENU; fields: [string, ReactNode][] };
-export function MonitorPanel({ tab, setTab, run, drones, frame, detail, focus, validation, stop, canReturn, error }: {
+export function MonitorPanel({ tab, setTab, run, drones, frame, detail, focus, validation, onIssue, error,
+  followId, follow, showCamera, recover, busy }: {
   tab: MonitorTab; setTab: (tab: MonitorTab) => void; run: Run; drones: Drone[]; frame: Frame; detail?: Detail;
-  focus: (point: PointENU) => void; validation: Validation | null; stop: (mode: 'HOVER' | 'RTL') => void;
-  canReturn: boolean; error: string;
+  focus: (point: PointENU) => void; validation: Validation | null; onIssue: (issue: Issue) => void; error: string;
+  followId: string | null; follow: (id: string) => void; showCamera: (id: string) => void;
+  recover: (id: string, action: RecoveryAction) => void; busy: boolean;
 }) {
+  const ratios = run.world?.blackboard?.visual_coverage_ratio;
+  const visualCoverage = typeof ratios === 'number' ? [['整体', ratios] as const] : Object.entries(ratios ?? {});
   return <>
     <div className="run-overview">
       <div className="section-head"><Badge state={run.log.state} /><small className="link-state">{run.link}</small></div>
       <div className="run-id"><code title={run.id ?? undefined}>{run.id ?? '尚未运行'}</code><span>PlanGraph {run.plan ? 'v' + run.plan.version : '—'}</span></div>
       {run.log.failure_reason && <p className="danger-text">{run.log.failure_reason}</p>}
-      <div className="field-row">
-        <button className="danger" disabled={!run.running} onClick={() => stop('HOVER')}>悬停</button>
-        <button className="danger" disabled={!canReturn} onClick={() => stop('RTL')}>返航</button>
-      </div>
     </div>
     <Tabs current={tab} set={setTab} options={ [['fleet', '任务与无人机'], ['events', '事件记录'], ['details', '选中对象详情']] } />
     <div className="panel-body">
@@ -108,20 +138,34 @@ export function MonitorPanel({ tab, setTab, run, drones, frame, detail, focus, v
             <div className="metric"><span>电量</span><progress max={100} value={drone.battery_pct} /><code>{drone.battery_pct.toFixed(0)}%</code></div>
             <code>ENU {displayPose(drone.pose)} m</code>
             {lat !== undefined && lon !== undefined && <code>经 {lon.toFixed(6)}° · 纬 {lat.toFixed(6)}°</code>}
-            <div className="chips">{drone.payloads.map(payload => <span className="pill" key={payload}>{payload}</span>)}</div>
+            <DroneCapabilities drone={drone} />
             {node && <div><small title={node.node_id}>{skillLabel(node.skill_name ?? 'SYNC_BARRIER')} · {statusLabel(node.status)}</small>
               <div className="metric"><progress max={1} value={node.progress} /><code>{Math.round(node.progress * 100)}%</code></div></div>}
+            <div className="drone-actions">
+              <button onClick={() => focus(drone.pose)}>聚焦</button>
+              <button aria-pressed={followId === drone.drone_id} onClick={() => follow(drone.drone_id)}>
+                {followId === drone.drone_id ? '取消跟随' : '跟随'}</button>
+              <button disabled={!online(drone)} onClick={() => showCamera(drone.drone_id)}>相机</button>
+              {!run.running && drone.status === 'HOVERING' && !drone.manual_standby && !drone.active_cmd_id &&
+                <button disabled={busy} onClick={() => recover(drone.drone_id, 'standby')}>恢复待命</button>}
+              {!run.running && ['HOVERING', 'EXECUTING'].includes(drone.status) &&
+                <button disabled={busy} onClick={() => recover(drone.drone_id, 'RTL')}>单机返航</button>}
+            </div>
           </article>;
         })}
         {Object.entries(run.world?.area_coverage_ratio ?? {}).map(([area, ratio]) => <div className="telemetry" key={area}>
           <strong>{area}</strong><div className="metric"><span>覆盖</span><progress max={1} value={ratio} /><code>{(ratio * 100).toFixed(1)}%</code></div>
+        </div>)}
+        {visualCoverage.map(([area, ratio]) => <div className="telemetry" key={'visual:' + area}>
+          <strong>{area}</strong><div className="metric"><span>视觉覆盖</span><progress max={1} value={ratio} />
+            <code>{(ratio * 100).toFixed(1)}%</code></div>
         </div>)}
         {Object.entries(run.world?.partial_progress ?? {}).map(([id, progress]) => <div className="list-row" key={id}>
           <span>{id}</span><span>{progress.completed_steps} / {progress.total_steps} 微步</span></div>)}
       </>}
       {tab === 'events' && <>
         {error && <p className="danger-text">{error}</p>}
-        {(run.log.validation ?? validation) && <ValidationView result={(run.log.validation ?? validation)!} />}
+        {(run.log.validation ?? validation) && <ValidationView result={(run.log.validation ?? validation)!} onIssue={onIssue} />}
         {!run.events.length && <p className="panel-empty">暂无运行事件</p>}
         <ol className="events">{[...run.events].reverse().map(event => <li key={event.event_id} className={event.severity.toLowerCase()}>
           <div><strong>{statusLabel(event.event_type)}</strong><code>{event.timestamp.toFixed(2)} s</code></div>
@@ -137,7 +181,9 @@ export function MonitorPanel({ tab, setTab, run, drones, frame, detail, focus, v
   </>;
 }
 
-export function TimelinePanel({ run }: { run: Run }) {
+export function TimelinePanel({ run, clockMode, selectedNodeId, pickNode }: {
+  run: Run; clockMode?: ClockMode; selectedNodeId: string | null; pickNode: (node: PlanNode) => void;
+}) {
   const groups = new Map<string, NonNullable<Run['plan']>['nodes'][string][]>();
   for (const node of Object.values(run.plan?.nodes ?? {})) {
     const id = node.drone_id ?? '同步屏障';
@@ -146,13 +192,20 @@ export function TimelinePanel({ run }: { run: Run }) {
     groups.set(id, nodes);
   }
   return <div className="gantt">
-    <div className="logical-clock"><span>仿真时钟</span><code>{run.world?.timestamp.toFixed(2) ?? '—'} s</code>
+    <div className="logical-clock"><span>{clockLabel(clockMode)}</span><code>{run.world?.timestamp.toFixed(2) ?? '—'} s</code>
       <span>任务耗时</span><code>{run.world?.elapsed_sec.toFixed(2) ?? '—'} s</code></div>
     {!groups.size && <p className="panel-empty">启动后按无人机显示执行节点。</p>}
     {[...groups].map(([id, nodes]) => <div className="gantt-row" key={id}><b>{id}</b><div>{nodes.map(node =>
-      <span className={'gantt-node state-' + node.status.toLowerCase()} key={node.node_id}
-        title={node.node_id + ' · ' + statusLabel(node.status)} style={{ '--progress': (node.progress * 100) + '%' } as React.CSSProperties}>
-        {skillLabel(node.skill_name ?? 'SYNC_BARRIER')} <small>{statusLabel(node.status)}</small></span>)}</div></div>)}
+      <button className={'gantt-node state-' + node.status.toLowerCase()} key={node.node_id} type="button"
+        aria-pressed={selectedNodeId === node.node_id} onClick={() => pickNode(node)}
+        title={[node.node_id, statusLabel(node.status), ...node.depends_on].join(' · ')}
+        style={{ '--progress': (node.progress * 100) + '%' } as React.CSSProperties}>
+        {skillLabel(node.skill_name ?? 'SYNC_BARRIER')} <small>{statusLabel(node.status)}</small>
+        <span className="gantt-dependency">{node.depends_on.length} 个前置</span>
+        {node.node_type === 'SYNC_BARRIER' && <span className="gantt-dependency">同步屏障</span>}
+        {node.loop_target_node_id && <span className="gantt-loop" title={'回到 ' + node.loop_target_node_id}>↻ 回环</span>}
+        {node.repeat_in_loop === false && <span className="gantt-dependency">单次</span>}
+      </button>)}</div></div>)}
   </div>;
 }
 
@@ -163,7 +216,8 @@ export function entityDetail(selection: EntitySelection, drones: Drone[], target
     if (drone) return { title: drone.drone_id, point: drone.pose, fields: [
       ['状态', <Badge state={drone.status} label={droneStatusLabel(drone)} />], ['电量', drone.battery_pct.toFixed(1) + '%'],
       ['ENU 位置', displayPose(drone.pose) + ' m'], ['航向', (((drone.pose.yaw ?? 0) * 180) / Math.PI).toFixed(1) + '°'],
-      ['载荷', drone.payloads.join(' / ') || '无'], ['活动节点', drone.active_node_id ?? '—'], ['指令', drone.active_cmd_id ?? '—'],
+      ['适配器', drone.adapter_type ?? '—'], ['返航点', drone.home_pose ? displayPose(drone.home_pose) + ' m' : '—'],
+      ['能力', <DroneCapabilities drone={drone} />], ['活动节点', drone.active_node_id ?? '—'], ['指令', drone.active_cmd_id ?? '—'],
     ] };
   }
   if (selection.kind === 'target') {

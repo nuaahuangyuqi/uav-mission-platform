@@ -4,17 +4,28 @@ import { api, ApiError, errorText } from './api/client';
 import { useRun } from './api/useRun';
 import { transformOf } from './components/AlignmentPreview';
 import CameraPanel from './components/CameraPanel';
-import { Badge, entityDetail, MonitorPanel, online, ScenePanel, TimelinePanel, toolNames } from './components/ConsolePanels';
+import { Badge, entityDetail, MonitorPanel, ScenePanel, TimelinePanel, toolNames } from './components/ConsolePanels';
 import type { MonitorTab, SceneTab } from './components/ConsolePanels';
-import { ConnectionsDialog, MissionDialog } from './components/Dialogs';
+import { ConnectionsDialog, Modal, NoFlyZones, SiteDialog } from './components/Dialogs';
+import MissionDrawer from './components/MissionDrawer';
+import type { DrawerLocation } from './components/MissionDrawer';
+import DispatchCard from './components/DispatchCard';
+import type { MapMenu } from './components/DispatchCard';
+import { taskChoices } from './components/TaskItemFields';
 import FloatingPanel from './components/FloatingPanel';
 import type { PanelState } from './components/FloatingPanel';
 import Icon from './components/Icon';
 import { geometryFields } from './components/SchemaForm';
+import type { PickMapPoint } from './components/SchemaForm';
 import MapSurface, { engines, makeRegistry } from './map/MapSurface';
 import type { Basemap, CameraInfo, CursorInfo, DrawTool, EntitySelection, Layers, MapSceneSnapshot, ViewMode } from './map/types';
-import type { Config, Drone, ExternalMap, FleetTransform, Frame, MissionRequest, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
-import { statusLabel } from './utils/labels';
+import type { Config, ConnectRequest, Drone, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, PlanNode, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
+import { clockLabel, online, statusLabel } from './utils/labels';
+import { drawingMetrics } from './utils/geo';
+import { useAirspaceDraft } from './state/useAirspaceDraft';
+import { rememberMission, savedMission, usePresets } from './state/usePresets';
+import type { TaskSetup } from './state/usePresets';
+import { locateIssue } from './state/validationLocation';
 
 const defaults: Frame = { mode: 'indoor', geo_origin: null, geofence_polygon: [], no_fly_zones: [], min_alt: .5, max_alt: 50 };
 const initialGroups: PluginGroups = { task: [], planner: [], skill: [], monitor: [], drone: [] };
@@ -26,7 +37,8 @@ const initialPanels: Record<'left' | 'right' | 'bottom' | 'camera', PanelState> 
   camera: { open: false, folded: false, z: 23 },
 };
 type Panel = keyof typeof initialPanels;
-type MapMenu = { point: PointENU; x: number; y: number };
+type RunContext = { id: string; frame: Frame; mapId?: string; items: SpatialTaskItem[]; drones: string[] };
+const runContextKey = 'ump-run-context';
 const EMPTY_SELECTION: EntitySelection = { kind: 'none', id: null };
 const boundedAlt = (frame: Frame) => Math.min(frame.max_alt, Math.max(frame.min_alt, 3));
 function isPoint(value: unknown): value is PointENU {
@@ -34,12 +46,16 @@ function isPoint(value: unknown): value is PointENU {
     [value.x, value.y, value.z].every(Number.isFinite);
 }
 
-function savedMission(): Partial<MissionRequest> {
-  try { return JSON.parse(localStorage.getItem('ump-mission-setup') ?? '{}'); } catch { return {}; }
+function savedRun(id: string): RunContext | undefined {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(runContextKey) ?? 'null') as RunContext | null;
+    if (saved?.id === id) return saved;
+  } catch { /* 共享运行以服务端状态为准，会话存储补充本页启动时的配置。 */ }
 }
 
 export default function App() {
   const [saved] = useState(savedMission);
+  const presets = usePresets();
   const [registry] = useState(makeRegistry);
   const [plugins, setPlugins] = useState(initialGroups);
   const [filtered, setFiltered] = useState<{ taskId: string; mode: Frame['mode']; groups: PluginGroups }>();
@@ -50,6 +66,7 @@ export default function App() {
   const [monitors, setMonitors] = useState<Selection[]>(saved.monitors ?? []);
   const [maps, setMaps] = useState<ExternalMap[]>([]);
   const [activeMap, setActiveMap] = useState<ExternalMap | null>(null);
+  const airspace = useAirspaceDraft(activeMap);
   const [inline, setInline] = useState<Frame>(saved.frame ?? defaults);
   const [alignment, setAlignment] = useState<FleetTransform>(transformOf(saved.frame ?? defaults));
   const [telemetryFrame, setTelemetryFrame] = useState<Frame>(defaults);
@@ -60,11 +77,18 @@ export default function App() {
   const [selectedDrones, setSelectedDrones] = useState<string[]>(saved.drone_ids ?? []);
   const chosenOnce = useRef(!!saved.drone_ids?.length);
   const [items, setItems] = useState<SpatialTaskItem[]>(saved.items ?? []);
-  const [validation, setValidation] = useState<Validation | null>(null);
-  const [dialog, setDialog] = useState<'mission' | 'connections' | null>(null);
+  const [checked, setChecked] = useState<{ key: string; result: Validation }>();
+  const [drawer, setDrawer] = useState(false);
+  const [location, setLocation] = useState<DrawerLocation>({ section: 'task' });
+  const [dialog, setDialog] = useState<'site' | 'launch' | 'connections' | 'plugin-health' | null>(null);
+  const [siteFocus, setSiteFocus] = useState<string>();
+  const [health, setHealth] = useState<Health>();
+  const [restoring, setRestoring] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState<{ text: string; warn: boolean }>();
+  const [alerts, setAlerts] = useState<{ id: string; text: string }[]>([]);
+  const knownAlerts = useRef(new Set<string>());
   const [theme, setTheme] = useState<'dark' | 'light'>(() => localStorage.getItem('ump-theme') === 'light' ? 'light' : 'dark');
   const [engine, setEngine] = useState('cesium-3d');
   const [viewMode, setViewMode] = useState<ViewMode>('3d');
@@ -76,10 +100,17 @@ export default function App() {
   const [focused, setFocused] = useState(false);
   const [sceneTab, setSceneTab] = useState<SceneTab>('entities');
   const [monitorTab, setMonitorTab] = useState<MonitorTab>('fleet');
+  const [cameraDroneId, setCameraDroneId] = useState('');
+  const [followDroneId, setFollowDroneId] = useState<string | null>(null);
   const [selection, setSelection] = useState<EntitySelection>(EMPTY_SELECTION);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [diagnosticItem, setDiagnosticItem] = useState<SpatialTaskItem>();
   const [tool, setTool] = useState<DrawTool>('select');
   const [schemaName, setSchemaName] = useState<string>();
-  const [resumeEditor, setResumeEditor] = useState(false);
+  const [monitorPick, setMonitorPick] = useState<{
+    label: string; apply: (point: PointENU) => void; monitors: Selection[]; frame: Frame;
+  }>();
+  const monitorPicker = useRef<PickMapPoint>();
   const [draft, setDraft] = useState<PointENU[]>([]);
   const [menu, setMenu] = useState<MapMenu>();
   const [cursor, setCursor] = useState<CursorInfo>();
@@ -90,10 +121,12 @@ export default function App() {
   const refreshSequence = useRef(0);
   const fitNext = useRef(false);
   const run = useRun();
-  const frame = activeMap?.frame ?? inline;
+  const baseFrame = activeMap?.frame ?? inline;
+  const frame = airspace.draft?.frame ?? baseFrame;
   const displayFrame = run.running && runFrame ? runFrame : frame;
   const drones = useMemo(() => run.running && run.world ? Object.values(run.world.drones) : restDrones,
     [run.running, run.world, restDrones]);
+  const choices = useMemo(() => taskChoices(drones), [drones]);
   const runDroneIds = new Set(run.log.droneIds ?? Object.values(run.plan?.nodes ?? {}).map(node => node.drone_id));
   const canRecover = (drone: Drone) => runDroneIds.has(drone.drone_id) && drone.status === 'HOVERING' && !drone.active_cmd_id;
   const canReturn = run.running || (run.log.state === 'ABORTED' && !busy && restDrones.some(canRecover));
@@ -118,27 +151,45 @@ export default function App() {
       ? [{ item_id: field.label + ' ' + (index + 1), kind: 'point' as const, geometry: [point] }] : []);
     return [];
   }), [schemaFields, taskValue, frame]);
-  const sceneItems = useMemo(() => run.running ? runItems : [...items, ...mappedItems], [run.running, runItems, items, mappedItems]);
+  const setup = useMemo<TaskSetup>(() => ({ items, drone_ids: selectedDrones, task_plugin_id: taskId,
+    task_config: taskValue, planner_plugin_id: plannerId, planner_config: plannerValue, monitors }),
+    [items, selectedDrones, taskId, taskValue, plannerId, plannerValue, monitors]);
+  const alignmentPending = Object.entries(transformOf(baseFrame)).some(([key, value]) => value !== alignment[key as keyof FleetTransform]);
+  const validationKey = useMemo(() => JSON.stringify([activeMap?.map_id, frame, alignment, setup]), [activeMap?.map_id, frame, alignment, setup]);
+  const validation = checked?.key === validationKey ? checked.result : null;
+  const sceneItems = useMemo(() => run.running ? runItems : [...items, ...mappedItems,
+    ...(diagnosticItem && !items.some(item => item.item_id === diagnosticItem.item_id) &&
+      !mappedItems.some(item => item.item_id === diagnosticItem.item_id) ? [diagnosticItem] : [])],
+    [run.running, runItems, items, mappedItems, diagnosticItem]);
+  const selectedRoute = useMemo(() => {
+    if (!selectedNodeId || !run.plan || (!run.running && runMapId !== activeMap?.map_id)) return undefined;
+    const node = run.plan.nodes[selectedNodeId];
+    if (!node?.drone_id) return undefined;
+    const params = node.skill_params;
+    const points = run.nodeRoutes[node.node_id] ?? (isPoint(params?.point) ? [params.point] : isPoint(params) ? [params] : []);
+    if (!points.length) return undefined;
+    const previous = node.depends_on.find(id => run.plan?.nodes[id]?.drone_id === node.drone_id && run.nodeRoutes[id]?.length);
+    const entry = previous ? run.nodeRoutes[previous].at(-1) : undefined;
+    return entry ? [entry, ...points] : points;
+  }, [selectedNodeId, run.plan, run.nodeRoutes, run.running, runMapId, activeMap?.map_id]);
   const scene = useMemo<MapSceneSnapshot>(() => ({
     frame: displayFrame, obstacles: activeMap?.obstacles ?? [], items: sceneItems, drones, targets, plan: run.plan,
-    tracks: run.tracks, dynamicNfz: run.world?.dynamic_nfz ?? [], layers, theme, selection, tool,
+    tracks: run.tracks, dynamicNfz: run.world?.dynamic_nfz ?? [], layers, theme, selection, tool, followDroneId, selectedRoute,
     coverage: run.running || runMapId === activeMap?.map_id ? run.world?.blackboard : undefined,
     draft: tool !== 'select' && draft.length && cursor ? [...draft, { ...cursor.enu, z: 0 }] : draft,
     contextPoint: menu?.point ?? null,
-  }), [displayFrame, activeMap, sceneItems, drones, targets, run.plan, run.tracks, run.world, run.running, runMapId, layers, theme, selection, tool, draft, cursor && tool !== 'select' ? cursor : null, menu]);
+  }), [displayFrame, activeMap, sceneItems, drones, targets, run.plan, run.tracks, run.world, run.running, runMapId, layers, theme, selection, tool, followDroneId, selectedRoute, draft, cursor && tool !== 'select' ? cursor : null, menu]);
 
   function notify(text: string, warn = false) { setToast({ text, warn }); }
   function failed(reason: unknown) {
     const message = errorText(reason);
     setError(message);
-    if (reason instanceof ApiError && reason.validation) setValidation(reason.validation);
     notify(message, true);
   }
   function updateDrones(next: Drone[]) {
     setDrones(next);
     const ids = next.filter(online).map(drone => drone.drone_id);
     if (!chosenOnce.current && ids.length) { chosenOnce.current = true; setSelectedDrones(ids); }
-    else setSelectedDrones(previous => previous.every(id => ids.includes(id)) ? previous : previous.filter(id => ids.includes(id)));
   }
   async function refresh(announce = false) {
     const id = ++refreshSequence.current;
@@ -153,7 +204,7 @@ export default function App() {
   useEffect(() => {
     api.plugins().then(setPlugins).catch(failed);
     api.maps().then(setMaps).catch(failed);
-    api.activeMap().then(active => {
+    const map = api.activeMap().then(active => {
       setActiveMap(active);
       if (active) {
         fitNext.current = true;
@@ -161,7 +212,23 @@ export default function App() {
         setTelemetryFrame(active.frame);
         setBasemap(active.frame.mode === 'outdoor' ? 'tianditu-img' : 'dark-grid');
       }
-    }).catch(failed);
+      return active;
+    }).catch(reason => { failed(reason); return null; });
+    void api.healthz().then(async result => {
+      setHealth(result);
+      const id = result.active_run_id;
+      if (!id) { await map; return; }
+      const [status, active] = await Promise.all([api.status(id), map]);
+      const context = savedRun(id);
+      const mission = status.validation?.mission;
+      const ids = mission?.assigned_drone_ids ?? context?.drones ??
+        [...new Set(Object.values(status.active_graph?.nodes ?? {}).flatMap(node => node.drone_id === null ? [] : [node.drone_id]))];
+      setRunFrame(mission?.frame ?? context?.frame ?? active?.frame ?? defaults);
+      setRunItems(mission?.items ?? context?.items ?? []);
+      setRunMapId(context?.mapId ?? active?.map_id);
+      if (ids.length) { chosenOnce.current = true; setSelectedDrones(ids); }
+      run.begin(id, ids.length ? ids : undefined, status);
+    }).catch(failed).finally(() => setRestoring(false));
   }, []);
   useEffect(() => {
     if (run.running) { refreshSequence.current++; return; }
@@ -171,11 +238,11 @@ export default function App() {
     return () => clearInterval(timer);
   }, [run.running]);
   useEffect(() => {
-    if (task) return;
+    if (task || !plugins.task.length) return;
     const next = plugins.task.find(plugin => !plugin.supported_modes.length || plugin.supported_modes.includes(frame.mode));
     if (next?.id !== taskId) {
       setTaskId(next?.id ?? '');
-      if (plugins.task.length) setTaskValue({});
+      setTaskValue({});
     }
   }, [plugins, frame.mode, taskId, task]);
   useEffect(() => {
@@ -213,53 +280,84 @@ export default function App() {
     const timer = setTimeout(() => setToast(undefined), 3800);
     return () => clearTimeout(timer);
   }, [toast]);
+  useEffect(() => { if (!run.running) setMenu(undefined); }, [run.running]);
+  function persistentAlert(id: string, text: string) {
+    if (knownAlerts.current.has(id)) return;
+    knownAlerts.current.add(id);
+    setAlerts(previous => [...previous, { id, text }]);
+  }
   const lastEvent = run.events.at(-1);
   useEffect(() => {
-    if (lastEvent) notify(statusLabel(lastEvent.event_type) + ' · ' + lastEvent.source, lastEvent.severity !== 'INFO');
-  }, [lastEvent]);
+    for (const event of run.events) if (event.severity === 'CRITICAL') {
+      const id = event.event_type === 'EMERGENCY_STOP' ? 'stop:' + run.id : event.event_id;
+      const reason = typeof event.payload.reason === 'string' ? ' · ' + event.payload.reason : '';
+      persistentAlert(id, statusLabel(event.event_type) + ' · ' + event.source + reason);
+    }
+    if (lastEvent && lastEvent.severity !== 'CRITICAL') {
+      notify(statusLabel(lastEvent.event_type) + ' · ' + lastEvent.source, lastEvent.severity === 'WARN');
+    }
+  }, [run.events]);
   useEffect(() => {
-    const listener = (event: KeyboardEvent) => { if (event.key === 'Escape') setMenu(undefined); };
-    window.addEventListener('keydown', listener);
-    return () => window.removeEventListener('keydown', listener);
-  }, []);
-  useEffect(() => { setValidation(null); }, [frame, items, alignment, selectedDrones, taskId, taskValue, plannerId, plannerValue, monitors]);
+    if (!run.log.failure_reason) return;
+    const id = run.log.failure_reason === '操作员急停' ? 'stop:' + run.id : 'failure:' + run.id + ':' + run.log.failure_reason;
+    persistentAlert(id, run.log.failure_reason);
+  }, [run.id, run.log.failure_reason]);
+  useEffect(() => { setDiagnosticItem(undefined); }, [validationKey]);
+  useEffect(() => { setSelectedNodeId(null); }, [run.id]);
 
   const patchPanel = (id: Panel, values: Partial<PanelState>) =>
     setPanels(previous => ({ ...previous, [id]: { ...previous[id], ...values } }));
   const showPanel = (id: Panel) => { setFocused(false); patchPanel(id, { open: true, folded: false, z: ++zIndex.current }); };
+  function focusMap(point: PointENU) {
+    setFollowDroneId(null);
+    registry.active?.flyTo(point);
+  }
   function select(value: EntitySelection, focus = false) {
     setSelection(value);
+    setSelectedNodeId(null);
     if (value.kind === 'none') return;
     setMonitorTab('details'); showPanel('right');
     const detail = entityDetail(value, drones, targets, sceneItems, obstacles);
-    if (focus && detail?.point) registry.active?.flyTo(detail.point);
+    if (focus && detail?.point) focusMap(detail.point);
   }
 
   function drawInto(next: DrawTool, field?: string) {
-    if (run.running && next !== 'select') return;
+    if ((run.running || busy || restoring) && next !== 'select') return;
     if (next === 'select') { exitDrawing(); return; }
-    setTool(next); setDraft([]); setMenu(undefined); setSchemaName(field);
-    if (dialog === 'mission') { setDialog(null); setResumeEditor(true); }
-    else { setSceneTab('draw'); showPanel('left'); }
+    setTool(next); setDraft([]); setMenu(undefined); setSchemaName(field); setMonitorPick(undefined);
+    if (dialog === 'site') setDialog(null);
+    if (!drawer && !field) { setSceneTab('draw'); showPanel('left'); }
   }
   function exitDrawing() {
-    setTool('select'); setDraft([]); setSchemaName(undefined);
-    if (resumeEditor) { setResumeEditor(false); setDialog('mission'); }
+    setTool('select'); setDraft([]); setSchemaName(undefined); setMonitorPick(undefined);
   }
+  // RJSF 可能复用未变化的字段组件，从 ref 读取当前配置再开始选点。
+  monitorPicker.current = (label, apply) => {
+    if (run.running || busy || restoring) return;
+    drawInto('point');
+    setMonitorPick({ label, apply, monitors, frame });
+  };
+  // 配置被编辑或切换坐标系后，旧表单的回填函数可能已指向其他数组项。
+  useEffect(() => {
+    if (monitorPick && (monitorPick.monitors !== monitors || monitorPick.frame !== frame || !drawer || run.running)) exitDrawing();
+  }, [monitorPick, monitors, frame, drawer, run.running]);
   function completeDrawing(points: PointENU[]) {
-    if (tool === 'select') return;
+    if (tool === 'select' || run.running || busy) return;
+    if (monitorPick) {
+      if (!points.length) return;
+      if (monitorPick.monitors === monitors && monitorPick.frame === frame) monitorPick.apply(points[0]);
+      exitDrawing();
+      return;
+    }
     const clean = points.filter((point, index) => !points.slice(0, index).some(previous => Math.hypot(previous.x - point.x, previous.y - point.y) < .09));
     const minimum = tool === 'point' ? 1 : tool === 'corridor' ? 2 : 3;
     if (clean.length < minimum) { notify('至少需要 ' + minimum + ' 个不同的顶点。', true); return; }
     const geometry = clean.map(point => ({ ...point, z: boundedAlt(frame) }));
     const pairs = clean.map(point => [point.x, point.y] as XY);
     if (tool === 'fence' || tool === 'nfz') {
-      if (activeMap) {
-        // 活动地图的高度与障碍元数据随新版地图一起提交。
-        const next = { ...frame, ...(tool === 'fence' ? { geofence_polygon: pairs } : { no_fly_zones: [...frame.no_fly_zones, pairs] }) };
-        void saveEditedMap(next);
-      } else setInline(tool === 'fence' ? { ...frame, geofence_polygon: pairs } :
-        { ...frame, no_fly_zones: [...frame.no_fly_zones, pairs] });
+      if (drawingMetrics(clean).area === 0) { notify('请画出有面积的空域。', true); return; }
+      editAirspace(previous => tool === 'fence' ? { ...previous, geofence_polygon: pairs } :
+        { ...previous, no_fly_zones: [...previous.no_fly_zones, pairs] });
     } else if (schemaName) {
       const field = schemaFields.find(entry => entry.name === schemaName);
       setTaskValue(previous => ({ ...previous, [schemaName]: field?.shape === 'point' ? geometry[0]
@@ -279,6 +377,35 @@ export default function App() {
       return tail && Math.hypot(tail.x - point.x, tail.y - point.y) < .09 ? previous : [...previous, point];
     });
   }
+  const undoPoint = () => setDraft(previous => previous.slice(0, -1));
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || dialog) return;
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      if (event.key === 'Escape') {
+        setMenu(undefined);
+        if (tool !== 'select') { event.preventDefault(); exitDrawing(); }
+      } else if (tool !== 'select' && event.key === 'Backspace') {
+        event.preventDefault(); undoPoint();
+      } else if (tool !== 'select' && tool !== 'point' && event.key === 'Enter') {
+        event.preventDefault(); completeDrawing(draft);
+      }
+    }
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  });
+  function editAirspace(change: (frame: Frame) => Frame) {
+    if (busy || run.running) return;
+    if (activeMap) airspace.edit(change);
+    else {
+      const next = change(inline);
+      setInline(next);
+      if (next.mode !== inline.mode) setBasemap(next.mode === 'outdoor' ? 'tianditu-img' : 'dark-grid');
+    }
+  }
+  function removeZone(index: number) {
+    editAirspace(previous => ({ ...previous, no_fly_zones: previous.no_fly_zones.filter((_, current) => current !== index) }));
+  }
   async function showActiveMap(active: ExternalMap, fit: boolean) {
     fitNext.current = fit;
     setActiveMap(active);
@@ -288,7 +415,7 @@ export default function App() {
     await refresh();
     return active;
   }
-  async function activate(id: string, transform = alignment, fit = true) {
+  async function activate(id: string, transform?: FleetTransform, fit = true) {
     refreshSequence.current++;
     return showActiveMap(await api.activateMap(id, transform), fit);
   }
@@ -305,18 +432,55 @@ export default function App() {
     setBusy(true); setError('');
     try { await work(); } catch (reason) { failed(reason); } finally { setBusy(false); }
   }
-  async function saveEditedMap(next: Frame) {
-    if (!activeMap) return;
-    await mapAction(async () => {
-      const revised = { ...activeMap, map_id: activeMap.map_id + '-' + crypto.randomUUID().slice(0, 6), frame: next };
-      const imported = await api.importMap(revised);
+  function saveEditedMap() {
+    const pending = airspace.draft;
+    if (!activeMap || !pending || run.running || busy) return;
+    const name = pending.name.trim();
+    if (!name) { notify('请填写空域修订名称。', true); return; }
+    if (pending.frame.min_alt > pending.frame.max_alt) {
+      notify('请检查空域的最低和最高高度。', true); return;
+    }
+    void mapAction(async () => {
+      const imported = await api.importMap({ ...activeMap, map_id: pending.id, name, frame: pending.frame });
+      await activate(imported.map_id, transformOf(pending.frame), false);
+      airspace.discard();
       setMaps(await api.maps());
-      await activate(imported.map_id, transformOf(next), false);
-      notify('已保存并激活空域修订地图');
+      notify('已保存并激活 ' + imported.name);
     });
   }
-  function open(ob: 'mission' | 'connections') { setError(''); setDialog(ob); setMenu(undefined); }
-  function connect(body: Config) {
+  function open(which: 'site' | 'connections') {
+    setError(''); setDialog(which); setMenu(undefined); setSiteFocus(undefined);
+  }
+  function navigate(next: DrawerLocation) {
+    setDrawer(true); setLocation(next);
+  }
+  function focusIssue(issue: Issue) {
+    const result = validation ?? run.log.validation;
+    const compiled = result?.mission?.items ?? [];
+    const { destination, item, droneId } = locateIssue(issue, [...items, ...compiled, ...mappedItems], drones, selectedDrones, monitors);
+    if (destination.section === 'site') { open('site'); setSiteFocus(destination.field); }
+    else navigate(destination);
+    setSelectedNodeId(null);
+    if (item) {
+      setDiagnosticItem(item);
+      setSelection({ kind: 'item', id: item.item_id });
+      if (item.geometry.length === 1) focusMap(item.geometry[0]);
+      else if (item.geometry.length > 1) { setFollowDroneId(null); registry.active?.fitScene(item.geometry); }
+    } else if (droneId) {
+      setSelection({ kind: 'drone', id: droneId });
+      const drone = drones.find(entry => entry.drone_id === droneId);
+      if (drone) focusMap(drone.pose);
+    }
+  }
+  function loadSetup(next: TaskSetup) {
+    exitDrawing();
+    setTaskId(next.task_plugin_id); setTaskValue(next.task_config);
+    setPlannerId(next.planner_plugin_id); setPlannerValue(next.planner_config);
+    setMonitors(next.monitors); setItems(next.items);
+    chosenOnce.current = true; setSelectedDrones(next.drone_ids);
+    setSelection(EMPTY_SELECTION); setChecked(undefined);
+  }
+  function connect(body: ConnectRequest) {
     void mapAction(async () => {
       refreshSequence.current++;
       await api.connect(body);
@@ -332,39 +496,84 @@ export default function App() {
       notify(id + (action === 'standby' ? ' 已恢复待命' : ' 已发送返航指令'));
     });
   }
+  const launchBlocked = !!airspace.draft || alignmentPending || tool !== 'select';
   function missionBody(): MissionRequest {
-    const appliedFrame = { ...frame, fleet_transform: alignment, mocap_transform: alignment };
-    const transmitFrame = !activeMap || Object.entries(transformOf(activeMap.frame))
-      .some(([key, value]) => value !== alignment[key as keyof FleetTransform]);
-    return { ...(transmitFrame && { frame: appliedFrame }), items, drone_ids: selectedDrones,
-      task_plugin_id: taskId, task_config: taskValue, planner_plugin_id: plannerId, planner_config: plannerValue,
-      monitors: monitors.filter(entry => compatible.monitor.some(plugin => plugin.id === entry.plugin_id)) };
+    return { ...(!activeMap && { frame: inline }), ...setup };
   }
-  async function submit(start: boolean) {
-    const body = missionBody();
+  async function precheck() {
+    if (busy || restoring || run.running || filtering) return;
+    const key = validationKey;
+    const issues: Issue[] = [];
+    if (airspace.draft) issues.push({ code: 'AIRSPACE_DRAFT', location: 'frame', message: '请先保存或放弃空域草稿。' });
+    if (alignmentPending) issues.push({ code: 'ALIGNMENT_PENDING', location: 'frame.fleet_transform', message: '请先应用机群对齐。' });
+    if (tool !== 'select') issues.push({ code: 'DRAW_PENDING', location: 'items', message: '请先完成或退出当前标绘。' });
+    if (!task) issues.push({ code: 'NO_TASK', location: 'task_plugin_id', message: '请选择任务插件。' });
+    if (!planner) issues.push({ code: 'NO_PLANNER', location: 'planner_plugin_id', message: '请选择兼容规划器。' });
+    if (!selectedDrones.length) issues.push({ code: 'NO_ASSIGNED_DRONES', location: 'drone_ids', message: '请至少选择一架无人机。' });
+    navigate({ section: 'result' });
+    setError('');
+    setChecked(undefined);
+    if (issues.length) {
+      setChecked({ key, result: { ok: false, issues, skill_mapping: {} } });
+      setLocation({ section: 'result', focusIssue: true });
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api.validate(missionBody());
+      setChecked({ key, result });
+    } catch (reason) {
+      const result = reason instanceof ApiError && reason.validation ? reason.validation :
+        { ok: false, issues: [{ code: 'PRECHECK_REQUEST', location: '', message: errorText(reason) }], skill_mapping: {} };
+      setChecked({ key, result });
+    } finally {
+      setBusy(false);
+      setLocation({ section: 'result', focusIssue: true });
+    }
+  }
+  function requestLaunch() {
+    if (busy || restoring || run.running || filtering) return;
+    if (validation?.ok && !launchBlocked) setDialog('launch');
+    else void precheck();
+  }
+  async function launch() {
+    if (busy || run.running || launchBlocked || !validation?.ok) return;
+    const body = missionBody(), check = validation;
     setBusy(true); setError('');
     try {
-      if (!task || !planner || !body.drone_ids.length) {
-        throw new ApiError('请选择任务类型、兼容规划器和参与无人机。');
-      }
-      const check = await api.validate(body);
-      setValidation(check);
-      if (!start || !check.ok) return;
       const response = await api.start(body);
-      setRunFrame(check.mission?.frame ?? body.frame ?? frame);
-      setRunMapId(activeMap?.map_id);
-      setRunItems(check.mission?.items ?? sceneItems);
-      setDialog(null); setTool('select'); setDraft([]); setSchemaName(undefined); setResumeEditor(false);
+      const context: RunContext = { id: response.run_id, frame: check.mission?.frame ?? body.frame ?? baseFrame,
+        mapId: activeMap?.map_id, items: check.mission?.items ?? sceneItems, drones: check.mission?.assigned_drone_ids ?? body.drone_ids };
+      setRunFrame(context.frame);
+      setRunMapId(context.mapId);
+      setRunItems(context.items);
+      setDialog(null); setDrawer(false); exitDrawing(); setChecked(undefined);
       setMonitorTab('fleet'); showPanel('right');
-      run.begin(response.run_id, check.mission?.assigned_drone_ids ?? body.drone_ids);
-      localStorage.setItem('ump-mission-setup', JSON.stringify(body));
+      run.begin(response.run_id, context.drones);
+      try {
+        sessionStorage.setItem(runContextKey, JSON.stringify(context));
+        rememberMission(body);
+      } catch { /* 运行已在服务端开始，浏览器存储只补充刷新后的上下文。 */ }
       notify('任务已启动');
-    } catch (reason) { failed(reason); } finally { setBusy(false); }
+    } catch (reason) {
+      setDialog(null);
+      const result = reason instanceof ApiError && reason.validation ? reason.validation :
+        { ok: false, issues: [{ code: 'LAUNCH_REQUEST', location: '', message: errorText(reason) }], skill_mapping: {} };
+      setChecked({ key: validationKey, result });
+      navigate({ section: 'result', focusIssue: true });
+    } finally { setBusy(false); }
+  }
+  function pickNode(node: PlanNode) {
+    setSelectedNodeId(node.node_id);
+    setSelection(node.drone_id ? { kind: 'drone', id: node.drone_id } : EMPTY_SELECTION);
   }
   async function stop(mode: 'HOVER' | 'RTL') {
     if (!run.id) return;
     if (run.running) {
-      try { await api.stop(run.id, mode); notify(mode === 'HOVER' ? '已提交悬停急停' : '已提交返航急停', true); }
+      try {
+        await api.stop(run.id, mode);
+        persistentAlert('stop:' + run.id, mode === 'HOVER' ? '已提交悬停急停' : '已提交返航急停');
+      }
       catch (reason) { failed(reason); }
       return;
     }
@@ -385,40 +594,42 @@ export default function App() {
       notify(messages.join('。'));
     });
   }
-  async function inject(kind: 'TARGET_DETECTED' | 'NEW_TASK_ITEM') {
-    if (!run.id || !menu || !run.running) return;
-    const { point } = menu;
-    setMenu(undefined);
-    try {
-      const payload = kind === 'TARGET_DETECTED' ? { point: { x: point.x, y: point.y, z: 0 }, label: '人工标记目标' }
-        : { item: { item_id: 'urgent_' + Date.now(), kind: 'point', geometry: [{ ...point, z: boundedAlt(displayFrame) }], priority: 10 } };
-      const response = await api.inject(run.id, kind, payload);
-      notify(response.published ? '事件已提交给任务调度器' : '同类事件已提交，请稍候');
-    } catch (reason) { failed(reason); }
+  async function inject(kind: 'TARGET_DETECTED' | 'NEW_TASK_ITEM', payload: Config) {
+    if (!run.id || !run.running) throw new ApiError('任务当前无法接收事件。');
+    const response = await api.inject(run.id, kind, payload);
+    setMenu(current => current === menu ? undefined : current);
+    notify(response.published ? '事件已提交给任务调度器' : '同类事件已提交，请稍候');
+  }
+  function updateItem(id: string, changes: Partial<SpatialTaskItem>) {
+    const nextId = changes.item_id ?? id;
+    setItems(previous => previous.map(item => {
+      const next = item.item_id === id ? { ...item, ...changes } : item;
+      return nextId !== id && next.dependencies?.includes(id)
+        ? { ...next, dependencies: next.dependencies.map(dependency => dependency === id ? nextId : dependency) } : next;
+    }));
+    if (nextId !== id && selection.kind === 'item' && selection.id === id) setSelection({ kind: 'item', id: nextId });
   }
 
   const chosen = entityDetail(selection, drones, targets, sceneItems, obstacles);
+  const metrics = drawingMetrics(draft);
   const toggleFocus = () => setFocused(value => !value);
-  return <main className="console" style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
-    <MapSurface registry={registry} engine={engine} scene={scene} mode={viewMode} basemap={basemap} grid={grid}
-      onFallback={() => { setEngine('flat-2d'); notify('Cesium 地图无法渲染，已切换到 ENU 平面。', true); }}
-      callbacks={{ onBasemapChange: setBasemap, onCursorMove: setCursor, onCameraChange: setCamera, onMapClick: mapClick,
-        onMapDblClick: () => completeDrawing(draft), onSelectEntity: (kind, id) => select({ kind, id }),
-        onContextMenu: (point, x, y) => {
-          if (run.running) setMenu({ point, x: Math.min(innerWidth - 240, x), y: Math.max(safeTop, Math.min(innerHeight - 128, y)) });
-        } }} />
+  return <main className={'console' + (drawer ? ' with-drawer' : '')} style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
     <header className="command-bar" ref={header}>
       <div className="brand"><span className="brand-icon"><Icon name="drone" size={26} /></span>
         <div><strong>UMP · 航迹控制台</strong><small>多无人机任务控制台</small></div></div>
       <div className="command-group command-setup">
-        <button onClick={() => open('mission')}><Icon name="config" />配置任务</button>
-        <button disabled={busy || run.running} onClick={() => fileInput.current?.click()}><Icon name="map" />导入地图</button>
-        <button className="summary-pill" onClick={() => open('mission')} title={activeMap?.name ?? '内联场地'}>
+        <button aria-expanded={drawer} aria-controls="mission-drawer" onClick={() => { setDrawer(value => !value); setMenu(undefined); }}>
+          <Icon name="config" />任务编排</button>
+        <button onClick={() => open('site')}><Icon name="map" />场地与对齐</button>
+        <button className="summary-pill" onClick={() => open('site')} title={activeMap?.name ?? '内联场地'}>
           <span>{activeMap?.name ?? '内联场地'}</span><Badge state={run.log.state} /></button>
       </div>
       <div className="command-group command-options">
         <button className="online-pill" onClick={() => open('connections')} title="服务与连接">
           <i className={drones.some(online) ? 'online' : ''} />{drones.filter(online).length}/{drones.length} 在线</button>
+        {health && <span className="pill" title={health.loaded_plugins + ' 个插件已加载'}>{clockLabel(health.clock_mode)}</span>}
+        {health?.status === 'degraded' && !!health.plugin_errors.length &&
+          <button className="danger plugin-health" onClick={() => setDialog('plugin-health')}>插件降级 · {health.plugin_errors.length}</button>}
         <select aria-label="地图引擎" value={engine} onChange={event => { setEngine(event.target.value); setMenu(undefined); }}>
           {engines.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select>
@@ -433,7 +644,11 @@ export default function App() {
         <button onClick={() => { setPanels(initialPanels); setFocused(false); zIndex.current = 22; }}>复位布局</button>
       </div>
       <div className="command-group command-execute">
-        <button className="primary" disabled={run.running || busy} onClick={() => open('mission')}><Icon name="play" />启动任务</button>
+        <button className="primary" disabled={restoring || run.running || busy || filtering} onClick={requestLaunch}>
+          <Icon name="play" />启动任务</button>
+      </div>
+      <div className="command-group command-safety" role="group" aria-label="安全控制区">
+        <span>安全控制</span>
         <button className="danger" disabled={!run.running} onClick={() => void stop('HOVER')}><Icon name="pause" />悬停急停</button>
         <button className="danger" disabled={!canReturn} onClick={() => void stop('RTL')}><Icon name="home" />{run.running ? '返航急停' : '返航'}</button>
       </div>
@@ -441,7 +656,7 @@ export default function App() {
     <input ref={fileInput} type="file" hidden accept=".geojson,.json,application/json" aria-label="选择地图文件" onChange={event => {
       const file = event.target.files?.[0];
       event.target.value = '';
-      if (!file) return;
+      if (!file || airspace.draft || busy || run.running) return;
       void mapAction(async () => {
         let data: unknown;
         try { data = JSON.parse(await file.text()); } catch { throw new ApiError('地图文件不是有效的 JSON。'); }
@@ -449,49 +664,81 @@ export default function App() {
           data.properties && typeof data.properties === 'object' && 'name' in data.properties);
         const imported = await api.importMap(data, hasName ? undefined : file.name.replace(/\.(geojson|json)$/i, ''));
         setMaps(await api.maps());
-        await activate(imported.map_id, alignment);
+        await activate(imported.map_id);
         notify('已激活地图 ' + imported.name);
       });
     }} />
+    <div className="map-workspace">
+    <MapSurface registry={registry} engine={engine} scene={scene} mode={viewMode} basemap={basemap} grid={grid}
+      onFallback={() => { setEngine('flat-2d'); notify('Cesium 地图无法渲染，已切换到 ENU 平面。', true); }}
+      callbacks={{ onCursorMove: setCursor, onCameraChange: setCamera, onMapClick: mapClick,
+        onMapDblClick: () => completeDrawing(draft), onSelectEntity: (kind, id) => select({ kind, id }),
+        onContextMenu: (point, x, y) => {
+          if (run.running) setMenu({ point, x, y });
+        } }} />
+    <div className="map-toolbar">
+    {!!alerts.length && <aside className="critical-banner" role="alert">
+      <div><strong>严重告警</strong><ul>{alerts.map(alert => <li key={alert.id}>{alert.text}</li>)}</ul></div>
+      <button aria-label="关闭严重告警" onClick={() => setAlerts([])}>×</button>
+    </aside>}
     <nav className="quick-tools" aria-label="快捷地图操作">
-      <button onClick={() => registry.active?.fitScene(drones.length ? drones.map(drone => drone.pose) : undefined)}><Icon name="locate" />定位机队</button>
+      <button onClick={() => { setFollowDroneId(null); registry.active?.fitScene(drones.length ? drones.map(drone => drone.pose) : undefined); }}>
+        <Icon name="locate" />定位机队</button>
       <button onClick={toggleFocus}><Icon name="focus" />{focused ? '退出专注' : '专注地图'}</button>
       <button onClick={() => { setSceneTab('draw'); showPanel('left'); }}><Icon name="draw" />标绘工具</button>
       <button onClick={() => { setSceneTab('layers'); showPanel('left'); }}><Icon name="layers" />业务图层</button>
     </nav>
+    {airspace.draft && <section className="airspace-draft" aria-label="空域草稿">
+      <strong>空域草稿</strong>
+      <fieldset className="setup-fields" disabled={busy || run.running || restoring}>
+        <label>修订名称<input aria-label="空域修订名称" value={airspace.draft.name}
+          onChange={event => airspace.rename(event.target.value)} /></label>
+        <details><summary>静态禁飞区 · {frame.no_fly_zones.length} 个</summary>
+          <NoFlyZones zones={frame.no_fly_zones} remove={removeZone} /></details>
+        <button onClick={() => { exitDrawing(); airspace.discard(); }}>放弃草稿</button>
+        <button className="primary" disabled={tool !== 'select'} onClick={saveEditedMap}>保存并激活空域版本</button>
+      </fieldset>
+    </section>}
     {tool !== 'select' && <div className="draw-banner">
-      <Icon name="draw" /><b>{toolNames[tool]}{schemaName ? ' · ' + (schemaFields.find(field => field.name === schemaName)?.label ?? '') : ''}</b>
-      <span>{draft.length} 个顶点</span>{tool !== 'point' && <button onClick={() => completeDrawing(draft)}>完成标绘</button>}
-      <button onClick={exitDrawing}>取消</button>
+      <Icon name="draw" /><b>{monitorPick ? '地图选点 · ' + monitorPick.label :
+        toolNames[tool] + (schemaName ? ' · ' + (schemaFields.find(field => field.name === schemaName)?.label ?? '') : '')}</b>
+      {monitorPick ? <span>单击地图确定位置</span> : <span>{draft.length} 个顶点 · {metrics.length.toFixed(2)} m</span>}
+      {draft.length >= 3 && ['area', 'fence', 'nfz'].includes(tool) && <span>面积 {metrics.area.toFixed(2)} m²</span>}
+      {tool !== 'point' && <button disabled={!draft.length} onClick={undoPoint}>撤销上一点</button>}
+      {tool !== 'point' && <button onClick={() => completeDrawing(draft)}>完成标绘</button>}
+      <button onClick={exitDrawing}>退出标绘</button>
     </div>}
-    {!focused && <>
+    </div>
+    {(!focused && (!drawer || tool === 'select')) && <>
       <FloatingPanel title="场景与标绘" icon={<Icon name="layers" />} dock="left" panel={panels.left} safeTop={safeTop}
         onChange={values => patchPanel('left', values)} onRaise={() => patchPanel('left', { z: ++zIndex.current })}>
         <ScenePanel tab={sceneTab} setTab={setSceneTab} drones={drones} targets={targets} items={sceneTab === 'draw' ? items : sceneItems}
           obstacles={obstacles} layers={layers} changeLayer={key => setLayers(previous => ({ ...previous, [key]: !previous[key] }))}
-          tool={tool} drawInto={drawInto} selection={selection} select={select} running={run.running}
-          updateItem={(id, changes) => setItems(previous => previous.map(item => item.item_id === id ? { ...item, ...changes } : item))}
+          tool={tool} drawInto={drawInto} selection={selection} select={select} running={run.running || restoring || busy} choices={choices}
+          updateItem={updateItem}
           removeItem={id => setItems(previous => previous.filter(item => item.item_id !== id))} />
       </FloatingPanel>
       <FloatingPanel title="运行监控与详情" icon={<Icon name="monitor" />} dock="right" panel={panels.right} safeTop={safeTop}
         onChange={values => patchPanel('right', values)} onRaise={() => patchPanel('right', { z: ++zIndex.current })}>
         <MonitorPanel tab={monitorTab} setTab={setMonitorTab} run={run} drones={drones} frame={displayFrame}
-          detail={chosen} focus={point => registry.active?.flyTo(point)} validation={validation} stop={stop}
-          canReturn={canReturn} error={error} />
+          detail={chosen} focus={focusMap} validation={validation} onIssue={focusIssue} error={error}
+          followId={followDroneId} follow={id => setFollowDroneId(previous => previous === id ? null : id)}
+          showCamera={id => { setCameraDroneId(id); showPanel('camera'); }} recover={recoverDrone} busy={busy || restoring} />
       </FloatingPanel>
       <FloatingPanel title="执行时间轴" icon={<Icon name="timeline" />} dock="bottom" panel={panels.bottom} safeTop={safeTop}
         onChange={values => patchPanel('bottom', values)} onRaise={() => patchPanel('bottom', { z: ++zIndex.current })}>
-        <TimelinePanel run={run} />
+        <TimelinePanel run={run} clockMode={health?.clock_mode} selectedNodeId={selectedNodeId} pickNode={pickNode} />
       </FloatingPanel>
     </>}
-    <CameraPanel drones={drones} panel={focused ? { ...panels.camera, open: false } : panels.camera} safeTop={safeTop}
+    <CameraPanel drones={drones} selection={cameraDroneId} setSelection={setCameraDroneId}
+      panel={focused ? { ...panels.camera, open: false } : panels.camera} safeTop={safeTop}
       onChange={values => patchPanel('camera', values)} onRaise={() => patchPanel('camera', { z: ++zIndex.current })} />
     <nav className="map-controls" aria-label="地图工具">
       <button title="指北" className="compass" onClick={() => registry.active?.northUp()}>
         <span style={{ transform: 'rotate(' + -camera.headingDeg + 'deg)' }}>▲<small>N</small></span></button>
       <button title="放大" onClick={() => registry.active?.zoomIn()}><Icon name="plus" /></button>
       <button title="缩小" onClick={() => registry.active?.zoomOut()}><Icon name="minus" /></button>
-      <button title="初始视角" onClick={() => registry.active?.resetView()}><Icon name="home" /></button>
+      <button title="初始视角" onClick={() => { setFollowDroneId(null); registry.active?.resetView(); }}><Icon name="home" /></button>
       <button title="切换 3D / 2D" disabled={engine === 'flat-2d'} onClick={() => setViewMode(viewMode === '3d' ? '2d' : '3d')}>
         {engine === 'flat-2d' ? '2D' : viewMode.toUpperCase()}</button>
       <details className="basemap-picker"><summary title="切换底图"><Icon name="layers" /></summary><div>
@@ -516,33 +763,55 @@ export default function App() {
         <span>俯仰 {camera.pitchDeg.toFixed(0)}°</span><strong>{displayFrame.mode === 'outdoor' ? '室外 WGS84' : '室内 ENU'}</strong>
       </div>
     </footer>
-    {menu && run.running && <div className="map-menu" style={{ left: menu.x, top: menu.y }}>
-      <div className="section-head"><code>{menu.point.x.toFixed(1)}, {menu.point.y.toFixed(1)} m</code>
-        <button aria-label="关闭地图菜单" onClick={() => setMenu(undefined)}>×</button></div>
-      <button onClick={() => void inject('TARGET_DETECTED')}><Icon name="target" />在此处注入疑似目标</button>
-      <button onClick={() => void inject('NEW_TASK_ITEM')}><Icon name="pin" />动态插单紧急任务点</button>
-    </div>}
+    </div>
+    {menu && run.running && <DispatchCard key={menu.x + ':' + menu.y + ':' + menu.point.x + ':' + menu.point.y}
+      menu={menu} safeTop={safeTop} altitude={boundedAlt(displayFrame)} choices={choices} close={() => setMenu(undefined)} submit={inject} />}
     {toast && <aside className={'toast ' + (toast.warn ? 'warn' : '')} role="status"><span>{toast.text}</span>
       <button aria-label="关闭提示" onClick={() => setToast(undefined)}>×</button></aside>}
-    {dialog === 'mission' && <MissionDialog frame={frame} onFrame={next => {
-      setInline(next); if (next.mode !== frame.mode) setBasemap(next.mode === 'outdoor' ? 'tianditu-img' : 'dark-grid');
-    }} active={activeMap} maps={maps} chosenMap={id => void mapAction(() => activate(id))}
-      importMap={() => fileInput.current?.click()} importMapFromSim={importMapFromSim} drones={drones} selectedDrones={selectedDrones}
-      toggleDrone={id => { chosenOnce.current = true; setSelectedDrones(current =>
-        current.includes(id) ? current.filter(value => value !== id) : [...current, id]); }}
+    <MissionDrawer open={drawer} close={() => setDrawer(false)} location={location} navigate={navigate}
+      task={task} tasks={availableTasks} taskValue={taskValue} setTask={setTaskValue}
+      pickTask={id => { if (id !== taskId) { exitDrawing(); setFiltered(undefined); setTaskId(id); setTaskValue({}); } }}
+      planner={planner} planners={compatible.planner} plannerValue={plannerValue} setPlanner={setPlannerValue}
+      pickPlanner={id => { if (id !== plannerId) { setPlannerId(id); setPlannerValue({}); } }}
+      monitors={monitors} monitorOptions={compatible.monitor} setMonitors={setMonitors}
+      drones={drones} selectedDrones={selectedDrones} toggleDrone={id => {
+        chosenOnce.current = true;
+        setSelectedDrones(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id]);
+      }} refresh={() => void refresh(true)} items={items} clearItems={() => { setItems([]); setSelection(EMPTY_SELECTION); }}
+      focusItem={id => select({ kind: 'item', id }, true)} hasSchemaGeometry={mappedItems.length > 0}
+      drawInto={drawInto} schemaFields={schemaFields} pickMonitorPoint={(label, apply) => monitorPicker.current?.(label, apply)}
+      validation={validation} onIssue={focusIssue} validate={() => void precheck()} launch={requestLaunch}
+      blocked={launchBlocked} busy={busy || restoring} running={run.running} filtering={filtering}
+      setup={setup} presets={presets} loadSetup={loadSetup} />
+    {dialog === 'site' && <SiteDialog active={activeMap} maps={maps} frame={frame} editAirspace={editAirspace}
+      draft={!!airspace.draft} focusField={siteFocus} chosenMap={id => void mapAction(() => activate(id))}
+      importMap={() => fileInput.current?.click()} importMapFromSim={importMapFromSim} drones={drones}
       refresh={() => void refresh(true)} transform={alignment} setTransform={setAlignment} telemetryFrame={telemetryFrame}
       applyAlignment={() => void mapAction(async () => {
         if (activeMap) await activate(activeMap.map_id, alignment, false);
         else setInline({ ...inline, fleet_transform: alignment, mocap_transform: alignment });
         notify(activeMap ? '机群对齐已应用' : '机群对齐已写入任务场地');
-      })} tasks={availableTasks} task={task} taskValue={taskValue}
-      pickTask={id => { if (taskId !== id) { setFiltered(undefined); setTaskId(id); setTaskValue({}); } }} setTask={setTaskValue}
-      planners={compatible.planner} planner={planner} plannerValue={plannerValue}
-      pickPlanner={id => { if (plannerId !== id) { setPlannerId(id); setPlannerValue({}); } }} setPlanner={setPlannerValue}
-      monitorOptions={compatible.monitor} monitors={monitors} setMonitors={setMonitors} schemaFields={schemaFields}
-      drawInto={drawInto} items={items} validation={validation} error={error} busy={busy} running={run.running} filtering={filtering}
-      close={() => setDialog(null)} validate={() => void submit(false)} start={() => void submit(true)} />}
-    {dialog === 'connections' && <ConnectionsDialog close={() => setDialog(null)} connect={connect} refresh={() => void refresh(true)} recover={recoverDrone}
-      busy={busy} error={error} plugins={plugins.drone} drones={drones} running={run.running} />}
+      })} drawInto={drawInto} removeZone={removeZone} error={error} busy={busy || restoring}
+      running={run.running} close={() => setDialog(null)} />}
+    {dialog === 'launch' && <Modal title="发射前确认" small onClose={() => { if (!busy) setDialog(null); }} footer={<>
+      <button disabled={busy} onClick={() => setDialog(null)}>返回编排</button>
+      <button className="primary" disabled={busy || launchBlocked || !validation?.ok} onClick={() => void launch()}>确认启动任务</button>
+    </>}>
+      <dl className="detail launch-summary">
+        <div><dt>场地</dt><dd>{activeMap?.name ?? '内联场地'}</dd></div>
+        <div><dt>参与机群</dt><dd>{validation?.mission?.assigned_drone_ids.length ?? selectedDrones.length} 架</dd></div>
+        <div><dt>任务插件</dt><dd>{task?.name || task?.id}</dd></div>
+        <div><dt>规划器</dt><dd>{planner?.name || planner?.id}</dd></div>
+        <div><dt>监控器</dt><dd>{monitors.map(entry => compatible.monitor.find(plugin => plugin.id === entry.plugin_id)?.name || entry.plugin_id).join('、') || '未手动配置'}</dd></div>
+      </dl>
+    </Modal>}
+    {dialog === 'connections' && <ConnectionsDialog close={() => setDialog(null)} connect={connect} refresh={() => void refresh(true)}
+      busy={busy || restoring} error={error} plugins={plugins.drone} drones={drones} running={run.running} />}
+    {dialog === 'plugin-health' && health && <Modal title="插件加载失败" onClose={() => setDialog(null)}>
+      <div className="plugin-errors">{health.plugin_errors.map(({ path, plugin_id, error }, index) =>
+        <article className="telemetry" key={path + ':' + index}>
+          {plugin_id && <strong>{plugin_id}</strong>}<code>{path}</code><p>{error}</p>
+        </article>)}</div>
+    </Modal>}
   </main>;
 }

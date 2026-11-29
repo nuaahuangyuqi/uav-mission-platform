@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 Position = tuple[float, float, float]
 Status = Literal["RUNNING", "SUCCEEDED", "FAILED", "PREEMPTED"]
 SKILLS = ("TAKEOFF", "GOTO", "HOVER", "RTL", "LAND")
+DROP_PAYLOAD = "DROP_PAYLOAD"
+CARGO_DROPPER = "cargo_dropper"
 CACHE_LIMIT = 200
 VERTICAL_TOLERANCE = 0.3
 
@@ -21,12 +23,22 @@ class Takeoff(Params):
     altitude: float = Field(gt=0)
 
 
-class Goto(Params):
+class Waypoint(Params):
     x: float
     y: float
     z: float = Field(ge=0)
     yaw: float | None = None
+
+
+class Goto(Waypoint):
     speed: float = Field(default=4.0, gt=0)
+
+
+class DropPayload(Params):
+    point: Waypoint
+    duration: float = Field(default=1.0, ge=0)
+    speed: float = Field(default=4.0, gt=0)
+    payload_name: str = CARGO_DROPPER
 
 
 class Hover(Params):
@@ -79,6 +91,7 @@ class Motion:
     elapsed: float = 0.0
     yaw: float | None = None
     length: float = 0.0
+    payload_name: str | None = None
 
 
 @dataclass
@@ -100,9 +113,14 @@ class Drone:
 
 
 class Fleet:
-    def __init__(self, positions: dict[str, Position], time_scale: float) -> None:
+    def __init__(
+        self, positions: dict[str, Position], time_scale: float, *,
+        geofence_bounds: tuple[float, float, float, float] | None = None, max_altitude: float | None = None,
+    ) -> None:
         self.drones = {key: Drone(key, point, point) for key, point in positions.items()}
         self.time_scale = time_scale
+        self.geofence_bounds = geofence_bounds
+        self.max_altitude = max_altitude
         self.sim_time = 0.0
         self.event_index = 0
         self.events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
@@ -147,7 +165,7 @@ class Fleet:
             "battery_pct": drone.battery_pct,
             "active_cmd_id": motion.command.cmd_id if motion else None,
             "cmd_progress": motion.command.progress if motion else 0.0,
-            "capabilities": list(SKILLS),
+            "capabilities": [*SKILLS, DROP_PAYLOAD] if CARGO_DROPPER in drone.payloads else list(SKILLS),
             "payloads": list(drone.payloads),
         }
 
@@ -215,7 +233,7 @@ class Fleet:
         command.error = error
         if status == "SUCCEEDED":
             command.progress = 1.0
-        command.result = {"pose": self._pose(drone)}
+        command.result = {"pose": self._pose(drone), **command.result}
         drone.terminal[command.cmd_id] = command
         if len(drone.terminal) > CACHE_LIMIT:
             drone.terminal.popitem(last=False)
@@ -229,9 +247,8 @@ class Fleet:
         drone.velocity = (0.0, 0.0, 0.0)
         self._terminal(drone, command, status)
 
-    @staticmethod
     def _build_motion(
-        drone: Drone, command: Command, skill: str, params: dict[str, Any],
+        self, drone: Drone, command: Command, skill: str, params: dict[str, Any],
     ) -> Motion | None:
         x, y, z = drone.position
         route: list[Position]
@@ -241,11 +258,26 @@ class Fleet:
             if z > 0 and z >= altitude - VERTICAL_TOLERANCE:
                 return None
             route = [(x, y, altitude)]
-        elif skill == "GOTO":
-            target = Goto.model_validate(params)
+        elif skill in {"GOTO", DROP_PAYLOAD}:
+            if skill == DROP_PAYLOAD:
+                if CARGO_DROPPER not in drone.payloads:
+                    raise ValueError("无人机未挂载 cargo_dropper")
+                drop = DropPayload.model_validate(params)
+                target = drop.point
+                motion.speed = drop.speed
+                motion.duration = drop.duration
+                motion.payload_name = drop.payload_name
+            else:
+                target = Goto.model_validate(params)
+                motion.speed = target.speed
             motion.yaw = target.yaw
-            motion.speed = target.speed
             route = [(target.x, target.y, target.z)]
+            if self.geofence_bounds is not None:
+                left, bottom, right, top = self.geofence_bounds
+                if not (left <= target.x <= right and bottom <= target.y <= top):
+                    raise ValueError("目标超出围栏")
+            if self.max_altitude is not None and target.z > self.max_altitude:
+                raise ValueError("目标超出场地限高")
         elif skill == "HOVER":
             motion.duration = Hover.model_validate(params).duration
             return motion
@@ -263,6 +295,17 @@ class Fleet:
         motion.length = sum(dist(left, right) for left, right in zip([drone.position, *route], route))
         return motion
 
+    def _hold_for_drop(self, drone: Drone, motion: Motion, dt: float) -> None:
+        assert motion.duration is not None
+        motion.elapsed += dt
+        if motion.elapsed >= motion.duration:
+            motion.command.result = {
+                "dropped": True, "payload_name": motion.payload_name, "drop_pose": self._pose(drone),
+            }
+            self._stop(drone, "SUCCEEDED")
+        else:
+            motion.command.progress = 0.5 + 0.5 * motion.elapsed / motion.duration
+
     def _advance(self, drone: Drone, motion: Motion, dt: float) -> None:
         if motion.skill == "HOVER":
             motion.elapsed += dt
@@ -270,6 +313,9 @@ class Fleet:
                 self._stop(drone, "SUCCEEDED")
             elif motion.duration is not None:
                 motion.command.progress = motion.elapsed / motion.duration
+            return
+        if motion.skill == DROP_PAYLOAD and not motion.waypoints:
+            self._hold_for_drop(drone, motion, dt)
             return
 
         budget = motion.speed * dt
@@ -294,13 +340,19 @@ class Fleet:
         if not motion.waypoints:
             if motion.yaw is not None:
                 drone.yaw = atan2(sin(motion.yaw), cos(motion.yaw))
-            self._stop(drone, "SUCCEEDED")
+            if motion.skill == DROP_PAYLOAD:
+                drone.velocity = (0.0, 0.0, 0.0)
+                # 到达后的剩余 tick 时间计入悬停，不重复计算飞行时间。
+                self._hold_for_drop(drone, motion, budget / motion.speed)
+            else:
+                self._stop(drone, "SUCCEEDED")
             return
         x, y, z = drone.position
         drone.velocity = ((x - start[0]) / dt, (y - start[1]) / dt, (z - start[2]) / dt)
         points = [drone.position, *motion.waypoints]
         remaining_path = sum(dist(left, right) for left, right in zip(points, points[1:]))
-        motion.command.progress = max(0.0, 1.0 - remaining_path / motion.length)
+        flight_progress = max(0.0, 1.0 - remaining_path / motion.length)
+        motion.command.progress = flight_progress * (0.5 if motion.skill == DROP_PAYLOAD else 1.0)
 
 
 def parse_positions(ids: list[str], overrides: dict[str, Any]) -> dict[str, Position]:

@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -50,12 +51,31 @@ async def list_plugins(
     planners = registry.planners_for_task(task_id, mode=mode) if task_id is not None else None
     return {
         category: [
-            {**entry.manifest.model_dump(), "config_json_schema": entry.config_json_schema}
+            {**entry.manifest.model_dump(exclude={"endpoint", "timeout_sec"}),
+             "config_json_schema": entry.config_json_schema}
             for entry in (planners if category == "planner" and planners is not None else registry.by_category(category))
             if mode is None or not entry.manifest.supported_modes or mode in entry.manifest.supported_modes
         ]
         for category in PLUGIN_TYPES
     }
+
+
+@router.get("/healthz")
+async def healthz(request: Request) -> dict[str, Any]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        await platform.check_heartbeats()
+        drones = (await platform.world.snapshot()).drones
+        registry = platform.registry
+        return {
+            "status": "degraded" if registry.load_errors else "ok",
+            "clock_mode": platform.clock_mode,
+            "online_drones": sum(drone.status != "OFFLINE" for drone in drones.values()),
+            "total_drones": len(drones),
+            "active_run_id": platform.active_run_id if platform.running else None,
+            "loaded_plugins": sum(len(registry.by_category(category)) for category in PLUGIN_TYPES),
+            "plugin_errors": [asdict(error) for error in registry.load_errors],
+        }
 
 
 @router.get("/drones")
@@ -190,22 +210,18 @@ async def import_map_from_sim(request: Request, body: ImportSimMapRequest | None
                 continue
             try:
                 candidate = parse_external_map(data, map_id=options.map_id, name=options.name)
-                previous = platform.maps.get(candidate.map_id)
-                if candidate.map_id == platform.active_map_id and candidate == previous:
+                if candidate.map_id == platform.active_map_id:
+                    if candidate != platform.maps.get(candidate.map_id):
+                        raise ValueError("活动地图正在使用，请用新的 map_id 导入")
                     return candidate.model_copy(update={"frame": platform.frame}) if options.activate else candidate
-                imported = platform.import_map(data, map_id=options.map_id, name=options.name)
+                if not options.activate:
+                    return platform.import_map(data, map_id=options.map_id, name=options.name)
             except ValueError as exc:
                 failure = str(exc)
                 continue
-            if not options.activate:
-                return imported
             try:
-                return await platform.activate_map(imported.map_id)
+                return await platform.activate_imported_map(candidate, data)
             except (KeyError, OSError, ValueError) as exc:
-                if previous is None:
-                    del platform.maps[imported.map_id]
-                else:
-                    platform.maps[imported.map_id] = previous
                 raise HTTPException(400, str(exc)) from exc
         if failure is not None:
             raise HTTPException(400, failure)

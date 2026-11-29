@@ -1,11 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { Config, Drone, ExternalMap, FleetTransform, Frame, Plugin, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from '../types';
+import type { Config, ConnectRequest, Drone, DroneConnectSpec, ExternalMap, FleetTransform, Frame, Issue, Plugin, PointENU, Validation, XY } from '../types';
 import type { DrawTool } from '../map/types';
-import { droneStatusLabel, locationLabel } from '../utils/labels';
+import { locationLabel, splitTags } from '../utils/labels';
 import AlignmentPreview, { transformOf } from './AlignmentPreview';
-import Icon from './Icon';
-import SchemaForm, { geometryFields, schemaFieldTitles } from './SchemaForm';
+import SchemaForm from './SchemaForm';
 
 export function Modal({ title, onClose, children, footer, small = false }: {
   title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; small?: boolean;
@@ -24,12 +23,17 @@ export function Modal({ title, onClose, children, footer, small = false }: {
   </dialog>;
 }
 
-export function ValidationView({ result, fieldTitles }: { result: Validation; fieldTitles?: Record<string, string> }) {
+export function ValidationView({ result, fieldTitles, onIssue }: {
+  result: Validation; fieldTitles?: Record<string, string>; onIssue?: (issue: Issue) => void;
+}) {
   return <div className={'validation ' + (result.ok ? 'ok' : 'error')} role="status">
     <strong>{result.ok ? '任务预检通过' : '任务预检未通过'}</strong>
-    {result.issues.map((issue, index) => <div className="issue" key={index}>
-      <code>{issue.code}</code><small>{locationLabel(issue.location, fieldTitles)}</small><span>{issue.message}</span>
-    </div>)}
+    {result.issues.map((issue, index) => {
+      const contents = <><code>{issue.code}</code><small>{locationLabel(issue.location, fieldTitles)}</small><span>{issue.message}</span></>;
+      return onIssue
+        ? <button type="button" className="issue issue-link" key={index} onClick={() => onIssue(issue)}>{contents}</button>
+        : <div className="issue" key={index}>{contents}</div>;
+    })}
     {Object.entries(result.skill_mapping).map(([id, skills]) => <div className="skill-map" key={id}>
       <b>{id}</b>{Object.entries(skills).map(([skill, mode]) => <span className="pill" key={skill}>
         {skill} · {mode === 'native' ? '原生' : '降级执行'}
@@ -38,7 +42,7 @@ export function ValidationView({ result, fieldTitles }: { result: Validation; fi
   </div>;
 }
 
-function PluginPicker({ options, selected, onSelect, empty }: {
+export function PluginPicker({ options, selected, onSelect, empty }: {
   options: Plugin[]; selected: string; onSelect: (id: string) => void; empty: string;
 }) {
   return options.length ? <div className="plugin-cards">{options.map(plugin =>
@@ -49,18 +53,18 @@ function PluginPicker({ options, selected, onSelect, empty }: {
     </button>)}</div> : <p className="muted">{empty}</p>;
 }
 
-function NumberField({ label, value, onChange, step = .1 }: {
-  label: string; value: number; onChange: (value: number) => void; step?: number;
+function NumberField({ id, label, value, onChange, step = .1 }: {
+  id?: string; label: string; value: number; onChange: (value: number) => void; step?: number;
 }) {
-  return <label className="field">{label}<input type="number" step={step} value={value}
+  return <label className="field">{label}<input id={id} type="number" step={step} value={value}
     onChange={event => { if (Number.isFinite(event.target.valueAsNumber)) onChange(event.target.valueAsNumber); }} /></label>;
 }
 
-function BoundaryField({ label, value, onChange }: { label: string; value: XY[] | XY[][]; onChange: (value: unknown) => void }) {
+function BoundaryField({ id, label, value, onChange }: { id?: string; label: string; value: XY[] | XY[][]; onChange: (value: unknown) => void }) {
   const [draft, setDraft] = useState<string>();
   const [invalid, setInvalid] = useState(false);
   return <label className="field">{label}
-    <textarea aria-invalid={invalid} rows={2} value={draft ?? JSON.stringify(value)}
+    <textarea id={id} aria-invalid={invalid} rows={2} value={draft ?? JSON.stringify(value)}
       onChange={event => {
         const input = event.target.value;
         setDraft(input);
@@ -77,178 +81,186 @@ const isPoint = (value: unknown): value is XY => Array.isArray(value) && value.l
 const isPolygon = (value: unknown): value is XY[] => Array.isArray(value) && value.every(isPoint);
 const defaultOrigin = { lat: 31.938635, lon: 118.789846, alt_amsl: 0 };
 
-type MissionDialogProps = {
-  frame: Frame; onFrame: (frame: Frame) => void; active: ExternalMap | null; maps: ExternalMap[];
+export function NoFlyZones({ zones, remove }: { zones: XY[][]; remove: (index: number) => void }) {
+  return <ol className="nfz-list">{zones.map((zone, index) => <li key={index}>
+    <span>禁飞区 {index + 1} · {zone.length} 个顶点</span><button type="button" className="danger-text"
+      onClick={() => remove(index)} aria-label={'删除禁飞区 ' + (index + 1)}>删除</button>
+  </li>)}</ol>;
+}
+
+type SiteDialogProps = {
+  frame: Frame; editAirspace: (change: (frame: Frame) => Frame) => void;
+  active: ExternalMap | null; maps: ExternalMap[]; draft: boolean; focusField?: string;
   chosenMap: (id: string) => void; importMap: () => void; importMapFromSim: () => void;
-  drones: Drone[]; selectedDrones: string[]; toggleDrone: (id: string) => void; refresh: () => void;
-  transform: FleetTransform; setTransform: (value: FleetTransform) => void; applyAlignment: () => void; telemetryFrame: Frame;
-  tasks: Plugin[]; task?: Plugin; taskValue: Config; pickTask: (id: string) => void; setTask: (value: Config) => void;
-  planners: Plugin[]; planner?: Plugin; plannerValue: Config; pickPlanner: (id: string) => void; setPlanner: (value: Config) => void;
-  monitorOptions: Plugin[]; monitors: Selection[]; setMonitors: (values: Selection[]) => void;
-  schemaFields: ReturnType<typeof geometryFields>; drawInto: (tool: DrawTool, field?: string) => void; items: SpatialTaskItem[];
-  validation: Validation | null; error: string; busy: boolean; running: boolean; filtering: boolean;
-  close: () => void; validate: () => void; start: () => void;
+  drones: Drone[]; refresh: () => void; transform: FleetTransform; setTransform: (value: FleetTransform) => void;
+  applyAlignment: () => void; telemetryFrame: Frame; drawInto: (tool: DrawTool) => void;
+  removeZone: (index: number) => void; error: string; busy: boolean; running: boolean; close: () => void;
 };
 
-export function MissionDialog(p: MissionDialogProps) {
-  const [zone, setZone] = useState('rules');
-  const checkResult = useRef<HTMLDivElement>(null);
-  const inlineFrame = useRef<HTMLDivElement>(null);
+export function SiteDialog(p: SiteDialogProps) {
   useEffect(() => {
-    if (p.validation || p.error) checkResult.current?.scrollIntoView({ block: 'nearest' });
-  }, [p.validation, p.error]);
-  const fieldTitles = Object.assign({}, ...[p.task, p.planner, ...p.monitorOptions]
-    .map(plugin => plugin && schemaFieldTitles(plugin.config_json_schema)));
-  function submit(action: () => void) {
-    const invalid = inlineFrame.current?.querySelector<HTMLTextAreaElement>('textarea[aria-invalid="true"]');
-    if (invalid) { invalid.focus(); return; }
-    action();
-  }
+    if (p.focusField === undefined) return;
+    const node = document.getElementById('site-' + p.focusField) ?? document.getElementById('site-airspace');
+    node?.focus();
+    node?.scrollIntoView({ block: 'nearest' });
+  }, [p.focusField]);
   const setOrigin = (key: keyof typeof defaultOrigin, value: number) =>
-    p.onFrame({ ...p.frame, geo_origin: { ...(p.frame.geo_origin ?? defaultOrigin), [key]: value } });
-  return <Modal title="配置任务" onClose={p.close} footer={<>
-    <span className="muted">{p.items.length} 个外部任务项 · 已选 {p.selectedDrones.length} 架无人机</span>
-    <button disabled={p.busy || p.filtering} onClick={() => submit(p.validate)}><Icon name="locate" />任务预检</button>
-    <button className="primary" disabled={p.busy || p.running || p.filtering || !p.task || !p.planner}
-      onClick={() => submit(p.start)}><Icon name="play" />确认并启动任务</button>
-  </>}>
-    <nav className="modal-nav" aria-label="任务配置区块">
-      {[['rules', '任务规则'], ['map', '地图与空域'], ['fleet', '参与机群与对齐'], ['plugins', '规划与监控']].map(([id, label]) =>
-        <button key={id} className={zone === id ? 'selected' : ''} onClick={() => {
-          setZone(id);
-          document.getElementById('setup-' + id)?.scrollIntoView({ block: 'start' });
-        }}>{label}</button>)}
-    </nav>
-    <fieldset className="setup-fields" disabled={p.busy}>
-    <section className="setup-section" id="setup-rules">
-      <h3>任务类型与规则</h3>
-      <PluginPicker options={p.tasks} selected={p.task?.id ?? ''} onSelect={p.pickTask} empty="当前场地没有可用任务插件。" />
-      {p.task && <SchemaForm plugin={p.task} value={p.taskValue} onChange={p.setTask} idPrefix="task-config" />}
-      <div className="field-row">
-        {p.schemaFields.map(field => <button key={field.name} disabled={p.running} onClick={() => p.drawInto(field.shape === 'polygon' ? 'area' : 'point', field.name)}>
-          <Icon name="draw" />标绘{field.label}</button>)}
-        <button disabled={p.running} onClick={() => p.drawInto('area')}><Icon name="plus" />标绘外部任务项</button>
-      </div>
-      {!!p.items.length && <p className="muted">外部任务项：{p.items.map(item => item.item_id).join('、')}</p>}
-    </section>
-    <section className="setup-section" id="setup-map">
-      <div className="section-head"><h3>外部地图与空域</h3></div>
-      <div className="map-import-actions">
-        <button disabled={p.running || p.busy} onClick={p.importMap}>导入 .geojson / .json</button>
-        <button disabled={p.running || p.busy} onClick={p.importMapFromSim}>从仿真器导入地图</button>
-      </div>
-      <div className="plugin-cards">{p.maps.map(map => <div className="plugin-card" key={map.map_id}>
-        <strong>{map.name}</strong><small>{map.frame.mode === 'outdoor' ? '室外' : '室内'} · {map.obstacles.length} 个障碍</small>
-        <button disabled={p.running || p.busy || p.active?.map_id === map.map_id} onClick={() => p.chosenMap(map.map_id)}>
-          {p.active?.map_id === map.map_id ? '当前活动地图' : '激活此地图'}</button>
-      </div>)}</div>
-      {!p.active && <div className="field-set" ref={inlineFrame}>
-        <div className="field-row">
-          <label className="field">场地模式<select value={p.frame.mode} onChange={event => {
-            const mode = event.target.value as Frame['mode'];
-            p.onFrame({ ...p.frame, mode, geo_origin: mode === 'outdoor' ? p.frame.geo_origin ?? defaultOrigin : null });
-          }}><option value="indoor">室内 ENU</option><option value="outdoor">室外 WGS84</option></select></label>
-          <NumberField label="最低高度 (m)" value={p.frame.min_alt} onChange={min_alt => p.onFrame({ ...p.frame, min_alt })} />
-          <NumberField label="最高高度 (m)" value={p.frame.max_alt} onChange={max_alt => p.onFrame({ ...p.frame, max_alt })} />
+    p.editAirspace(frame => ({ ...frame, geo_origin: { ...(frame.geo_origin ?? defaultOrigin), [key]: value } }));
+  const disabled = p.busy || p.running;
+  return <Modal title="场地与对齐" onClose={p.close}>
+    <fieldset className="setup-fields" disabled={disabled}>
+      <section className="setup-section">
+        <h3>活动地图</h3>
+        {p.draft && <p className="muted">请先保存或放弃空域草稿，再切换地图或应用对齐。</p>}
+        <div className="map-import-actions">
+          <button disabled={p.draft} onClick={p.importMap}>导入 .geojson / .json</button>
+          <button disabled={p.draft} onClick={p.importMapFromSim}>从仿真器导入地图</button>
         </div>
-        {p.frame.mode === 'outdoor' && <div className="field-row">
-          <NumberField label="原点经度" step={.000001} value={p.frame.geo_origin?.lon ?? defaultOrigin.lon} onChange={value => setOrigin('lon', value)} />
+        <div className="plugin-cards">{p.maps.map(map => <div className="plugin-card" key={map.map_id}>
+          <strong>{map.name}</strong><small>{map.frame.mode === 'outdoor' ? '室外' : '室内'} · {map.obstacles.length} 个障碍</small>
+          <button disabled={p.draft || p.active?.map_id === map.map_id} onClick={() => p.chosenMap(map.map_id)}>
+            {p.active?.map_id === map.map_id ? '当前活动地图' : '激活此地图'}</button>
+        </div>)}</div>
+      </section>
+      <section className="setup-section">
+        <h3 id="site-airspace" tabIndex={-1}>{p.active ? '活动地图空域' : '内联场地'}</h3>
+        <div className="field-row">
+          {!p.active && <label className="field">场地模式<select id="site-mode" value={p.frame.mode} onChange={event => {
+            const mode = event.target.value as Frame['mode'];
+            p.editAirspace(frame => ({ ...frame, mode, geo_origin: mode === 'outdoor' ? frame.geo_origin ?? defaultOrigin : null }));
+          }}><option value="indoor">室内 ENU</option><option value="outdoor">室外 WGS84</option></select></label>}
+          <NumberField id="site-min_alt" label="最低高度 (m)" value={p.frame.min_alt}
+            onChange={min_alt => p.editAirspace(frame => ({ ...frame, min_alt }))} />
+          <NumberField id="site-max_alt" label="最高高度 (m)" value={p.frame.max_alt}
+            onChange={max_alt => p.editAirspace(frame => ({ ...frame, max_alt }))} />
+        </div>
+        {!p.active && p.frame.mode === 'outdoor' && <div className="field-row">
+          <NumberField id="site-geo_origin" label="原点经度" step={.000001} value={p.frame.geo_origin?.lon ?? defaultOrigin.lon} onChange={value => setOrigin('lon', value)} />
           <NumberField label="原点纬度" step={.000001} value={p.frame.geo_origin?.lat ?? defaultOrigin.lat} onChange={value => setOrigin('lat', value)} />
           <NumberField label="原点高程 (m)" value={p.frame.geo_origin?.alt_amsl ?? 0} onChange={value => setOrigin('alt_amsl', value)} />
         </div>}
-        <BoundaryField label="电子围栏 ENU" value={p.frame.geofence_polygon} onChange={value => {
+        <BoundaryField id="site-geofence_polygon" label="电子围栏 ENU" value={p.frame.geofence_polygon} onChange={value => {
           if (!isPolygon(value)) throw new Error();
-          p.onFrame({ ...p.frame, geofence_polygon: value });
+          p.editAirspace(frame => ({ ...frame, geofence_polygon: value }));
         }} />
-        <BoundaryField label="静态禁飞区 ENU" value={p.frame.no_fly_zones} onChange={value => {
-          if (!Array.isArray(value) || !value.every(isPolygon)) throw new Error();
-          p.onFrame({ ...p.frame, no_fly_zones: value });
-        }} />
+        <details><summary id="site-no_fly_zones">静态禁飞区 · {p.frame.no_fly_zones.length} 个</summary>
+          <NoFlyZones zones={p.frame.no_fly_zones} remove={p.removeZone} />
+          {!p.active && <BoundaryField label="静态禁飞区 ENU" value={p.frame.no_fly_zones} onChange={value => {
+            if (!Array.isArray(value) || !value.every(isPolygon)) throw new Error();
+            p.editAirspace(frame => ({ ...frame, no_fly_zones: value }));
+          }} />}
+        </details>
         <div className="field-row">
-          <button onClick={() => p.onFrame({ ...p.frame, geofence_polygon: [[-50, -50], [50, -50], [50, 50], [-50, 50]] })}>填入默认围栏</button>
-          <button disabled={p.running} onClick={() => p.drawInto('fence')}>标绘围栏</button>
-          <button disabled={p.running} onClick={() => p.drawInto('nfz')}>标绘禁飞区</button>
+          {!p.active && <button onClick={() => p.editAirspace(frame => ({
+            ...frame, geofence_polygon: [[-50, -50], [50, -50], [50, 50], [-50, 50]],
+          }))}>填入默认围栏</button>}
+          <button onClick={() => p.drawInto('fence')}>标绘围栏</button>
+          <button onClick={() => p.drawInto('nfz')}>标绘禁飞区</button>
         </div>
-      </div>}
-    </section>
-    <section className="setup-section" id="setup-fleet">
-      <div className="section-head"><h3>参与机群与地图对齐</h3><button disabled={p.running} onClick={p.refresh}>刷新遥测</button></div>
-      {p.drones.length ? <div className="fleet-rows">{p.drones.map(drone => <label key={drone.drone_id} className="fleet-row">
-        <input type="checkbox" disabled={drone.status === 'OFFLINE'} checked={p.selectedDrones.includes(drone.drone_id)}
-          onChange={() => p.toggleDrone(drone.drone_id)} />
-        <b>{drone.drone_id}</b><span>{droneStatusLabel(drone)} · {drone.battery_pct.toFixed(1)}%</span>
-        <code>{[drone.pose.x, drone.pose.y, drone.pose.z].map(n => n.toFixed(2)).join(' / ')} m · {((drone.pose.yaw ?? 0) * 180 / Math.PI).toFixed(1)}°</code>
-        <span>{drone.payloads.join(' / ') || '无载荷'}</span>
-      </label>)}</div> : <p className="muted">请先在「服务与连接」接入无人机。</p>}
-      <div className="field-row four">
-        {(['offset_x', 'offset_y', 'offset_z', 'yaw_offset'] as const).map((key, index) => <NumberField key={key}
-          label={['东向偏移 (m)', '北向偏移 (m)', '垂直偏移 (m)', '偏航 (°)'][index]}
-          value={index === 3 ? +(p.transform[key] * 180 / Math.PI).toFixed(2) : p.transform[key]}
-          onChange={value => p.setTransform({ ...p.transform, [key]: index === 3 ? value * Math.PI / 180 : value })} />)}
-      </div>
-      <AlignmentPreview drones={p.drones} frame={p.frame} source={transformOf(p.telemetryFrame)} transform={p.transform} onChange={p.setTransform} />
-      <div className="section-head">
-        <small className="muted">拖动预览平移 · Shift + 拖动旋转</small>
-        <button disabled={p.running || p.busy} onClick={p.applyAlignment}>应用对齐到地图</button>
-      </div>
-    </section>
-    <section className="setup-section" id="setup-plugins">
-      <h3>兼容规划器与监控插件</h3>
-      <PluginPicker options={p.planners} selected={p.planner?.id ?? ''} onSelect={p.pickPlanner}
-        empty={p.filtering ? '查询兼容规划器…' : '当前任务没有兼容规划器。'} />
-      {p.planner && <SchemaForm plugin={p.planner} value={p.plannerValue} onChange={p.setPlanner} idPrefix="planner-config" />}
-      {!!p.monitorOptions.length && <h4>监控插件</h4>}
-      {p.monitorOptions.map(plugin => {
-        const current = p.monitors.find(entry => entry.plugin_id === plugin.id);
-        return <div className="monitor-config" key={plugin.id}>
-          <label><input type="checkbox" checked={!!current} onChange={() => p.setMonitors(current
-            ? p.monitors.filter(entry => entry.plugin_id !== plugin.id) : [...p.monitors, { plugin_id: plugin.id, config: {} }])} />{plugin.name || plugin.id}</label>
-          {current && <SchemaForm plugin={plugin} value={current.config} idPrefix={'monitor-' + plugin.id}
-            onChange={config => p.setMonitors(p.monitors.map(entry => entry.plugin_id === plugin.id ? { ...entry, config } : entry))} />}
-        </div>;
-      })}
-    </section>
+      </section>
+      <section className="setup-section">
+        <div className="section-head"><h3 id="site-fleet_transform" tabIndex={-1}>机群对齐</h3><button onClick={p.refresh}>刷新遥测</button></div>
+        <div className="field-row four">
+          {(['offset_x', 'offset_y', 'offset_z', 'yaw_offset'] as const).map((key, index) => <NumberField key={key}
+            label={['东向偏移 (m)', '北向偏移 (m)', '垂直偏移 (m)', '偏航 (°)'][index]}
+            value={index === 3 ? +(p.transform[key] * 180 / Math.PI).toFixed(2) : p.transform[key]}
+            onChange={value => p.setTransform({ ...p.transform, [key]: index === 3 ? value * Math.PI / 180 : value })} />)}
+        </div>
+        <AlignmentPreview drones={p.drones} frame={p.frame} source={transformOf(p.telemetryFrame)} transform={p.transform}
+          onChange={value => { if (!disabled) p.setTransform(value); }} />
+        <div className="section-head"><small className="muted">拖动预览平移 · Shift + 拖动旋转</small>
+          <button disabled={p.draft} onClick={p.applyAlignment}>应用对齐到地图</button></div>
+      </section>
     </fieldset>
-    <div ref={checkResult}>
-      {p.error && <p role="alert" className="danger-text">{p.error}</p>}
-      {p.validation && <ValidationView result={p.validation} fieldTitles={fieldTitles} />}
-    </div>
+    {p.error && <p role="alert" className="danger-text">{p.error}</p>}
   </Modal>;
 }
 
-export function ConnectionsDialog({ close, connect, refresh, recover, busy, error, plugins, drones, running }: {
-  close: () => void; connect: (body: Config) => void; refresh: () => void; busy: boolean; error: string;
-  recover: (id: string, action: RecoveryAction) => void;
+type ConnectionRow = {
+  key: string; id: string; pluginId: string; url: string; tags?: string; config: Config; initial?: PointENU; advanced?: boolean;
+};
+const newConnectionRow = (): ConnectionRow =>
+  ({ key: crypto.randomUUID(), id: '', pluginId: '', url: '', config: {} });
+const connectFields = new Set(['drone_id', 'base_url', 'payloads', 'initial_pose']);
+
+export function ConnectionsDialog({ close, connect, refresh, busy, error, plugins, drones, running }: {
+  close: () => void; connect: (body: ConnectRequest) => void; refresh: () => void; busy: boolean; error: string;
   plugins: Plugin[]; drones: Drone[]; running: boolean;
 }) {
-  const [url, setUrl] = useState('');
-  const [ids, setIds] = useState('');
-  const [plugin, setPlugin] = useState('');
+  const [rows, setRows] = useState(() => [newConnectionRow()]);
   const [replace, setReplace] = useState(false);
-  return <Modal small title="服务与连接" onClose={close} footer={<>
-    <button disabled={busy || running} onClick={refresh}>刷新遥测</button>
-    <button disabled={busy || running} onClick={() => connect({})}>连接默认仿真机群</button>
-    <button className="primary" disabled={busy || running} onClick={() => connect({
-      ...url.trim() && { base_url: url.trim() },
-      ...ids.trim() && { drone_ids: ids.split(/[,，]/).map(id => id.trim()).filter(Boolean) },
-      ...plugin && { plugin_id: plugin }, replace,
-    })}>连接机群</button>
+  const [inputError, setInputError] = useState('');
+  const disabled = busy || running;
+  const edit = (key: string, changes: Partial<ConnectionRow>) =>
+    setRows(previous => previous.map(row => row.key === key ? { ...row, ...changes } : row));
+
+  function submit() {
+    const ids = rows.map(row => row.id.trim());
+    if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
+      setInputError('每行须填写非空且不重复的无人机 ID。');
+      return;
+    }
+    setInputError('');
+    const specs: DroneConnectSpec[] = rows.map((row, index) => ({
+      drone_id: ids[index], plugin_id: row.pluginId || undefined, base_url: row.url.trim() || undefined,
+      initial_pose: row.initial, payloads: row.tags === undefined ? undefined : splitTags(row.tags), config: row.config,
+    }));
+    connect({ drones: specs, replace });
+  }
+
+  return <Modal title="服务与连接" onClose={close} footer={<>
+    <button disabled={disabled} onClick={refresh}>刷新遥测</button>
+    <button disabled={disabled} onClick={() => { setInputError(''); connect({ replace }); }}>连接默认仿真机群</button>
+    <button className="primary" disabled={disabled || (!rows.length && !replace)} onClick={submit}>连接机群</button>
   </>}>
-    <label className="field">服务地址<input value={url} onChange={event => setUrl(event.target.value)} placeholder="http://127.0.0.1:9200" /></label>
-    <label className="field">无人机 ID<input value={ids} onChange={event => setIds(event.target.value)} placeholder="逗号分隔，由服务提供" /></label>
-    <label className="field">无人机适配器<select value={plugin} onChange={event => setPlugin(event.target.value)}>
-      <option value="">使用平台默认</option>{plugins.map(entry => <option key={entry.id} value={entry.id}>{entry.name || entry.id}</option>)}
-    </select></label>
-    <label className="check"><input type="checkbox" checked={replace} onChange={event => setReplace(event.target.checked)} />用本次连接替换当前机群</label>
-    <div className="fleet-rows">{drones.map(drone => <div key={drone.drone_id} className="list-row">
-      <b>{drone.drone_id}</b><span>{droneStatusLabel(drone)} · {drone.battery_pct.toFixed(0)}%</span>
+    <fieldset disabled={disabled}>
       <div className="field-row">
-        <button disabled={busy || running || drone.status !== 'HOVERING' || drone.manual_standby || !!drone.active_cmd_id}
-          title="允许悬停中的无人机接收下一项任务" onClick={() => recover(drone.drone_id, 'standby')}>恢复待命</button>
-        <button disabled={busy || running || !['HOVERING', 'EXECUTING'].includes(drone.status)}
-          onClick={() => recover(drone.drone_id, 'RTL')}>发送返航</button>
+        <button onClick={() => setRows(previous => [...previous, newConnectionRow()])}>新增无人机</button>
+        <button disabled={!drones.length} onClick={() => {
+          setInputError('');
+          setRows(drones.map(drone => ({ ...newConnectionRow(), id: drone.drone_id,
+            pluginId: plugins.some(plugin => plugin.id === drone.adapter_type) ? drone.adapter_type! : '',
+            tags: drone.payloads.join(', '),
+          })));
+        }}>载入当前机群</button>
+        <label className="check"><input type="checkbox" checked={replace} onChange={event => setReplace(event.target.checked)} />替换当前机群</label>
       </div>
-    </div>)}</div>
-    {error && <p className="danger-text" role="alert">{error}</p>}
+      {rows.map((row, index) => {
+        const plugin = plugins.find(entry => entry.id === row.pluginId);
+        const schema = plugin?.config_json_schema;
+        const extra = Object.fromEntries(Object.entries(schema?.properties ?? {}).filter(([name]) => !connectFields.has(name)));
+        return <section className="connection-row" key={row.key} aria-label={'无人机配置 ' + (index + 1)}>
+          <div className="field-row">
+            <label className="field">无人机 ID<input value={row.id} onChange={event => edit(row.key, { id: event.target.value })} /></label>
+            <label className="field">适配器<select value={row.pluginId}
+              onChange={event => edit(row.key, { pluginId: event.target.value, config: {} })}>
+              <option value="">沿用当前或平台默认</option>
+              {plugins.map(entry => <option key={entry.id} value={entry.id}>{entry.name || entry.id}</option>)}
+            </select></label>
+            <button className="danger-text" onClick={() => setRows(previous => previous.filter(entry => entry.key !== row.key))}>删除行</button>
+          </div>
+          <div className="field-row">
+            <label className="field">服务地址<input type="url" value={row.url} placeholder="留空沿用现有设置"
+              onChange={event => edit(row.key, { url: event.target.value })} /></label>
+            <label className="field">载荷标签<input value={row.tags ?? ''} placeholder="多个用逗号分隔"
+              onChange={event => edit(row.key, { tags: event.target.value })} /></label>
+          </div>
+          <label className="check"><input type="checkbox" checked={!!row.initial} onChange={event =>
+            edit(row.key, { initial: event.target.checked ? { x: 0, y: 0, z: 0, yaw: 0 } : undefined })} />设置初位</label>
+          {row.initial && <div className="field-row four">
+            {(['x', 'y', 'z', 'yaw'] as const).map((axis, i) => <NumberField key={axis}
+              label={['东 (m)', '北 (m)', '高 (m)', '航向 (rad)'][i]} value={row.initial?.[axis] ?? 0}
+              onChange={value => edit(row.key, { initial: { ...row.initial!, [axis]: value } })} />)}
+          </div>}
+          {plugin && Object.keys(extra).length > 0 && <details onToggle={event => edit(row.key, { advanced: event.currentTarget.open })}>
+            <summary>适配器配置</summary>
+            {row.advanced && <SchemaForm plugin={{ ...plugin, config_json_schema: { ...schema, properties: extra,
+              required: schema?.required?.filter((name: string) => !connectFields.has(name)) } }}
+              value={row.config} onChange={config => edit(row.key, { config })} idPrefix={'adapter-' + row.key} />}
+          </details>}
+        </section>;
+      })}
+    </fieldset>
+    {(inputError || error) && <p className="danger-text" role="alert">{inputError || error}</p>}
   </Modal>;
 }

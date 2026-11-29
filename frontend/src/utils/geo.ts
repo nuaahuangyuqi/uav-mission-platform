@@ -42,3 +42,15 @@ export function enuToLla(origin: Origin, point: Point): [number, number, number]
   const altitude = p * Math.cos(lat) + z * sinLat - a * Math.sqrt(1 - e2 * sinLat * sinLat);
   return [lat / rad, Math.atan2(y, x) / rad, altitude];
 }
+
+export function drawingMetrics(points: Point[]) {
+  let length = 0, doubledArea = 0;
+  const origin = points[0];
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    length += Math.hypot(b.x - a.x, b.y - a.y);
+    // 先减去第一个顶点，避免远离 ENU 原点时大数相减影响面积。
+    doubledArea += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+  }
+  return { length, area: Math.abs(doubledArea) / 2 };
+}

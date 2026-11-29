@@ -11,7 +11,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, 
 from websockets.asyncio.client import connect as connect_ws
 from websockets.exceptions import WebSocketException
 
-from ump.core.clock import SimClock
+from ump.core.clock import ClockProvider, SimClock
 from ump.core.models import DroneState, FrameConfig, GeoOrigin, GeoTransformer, PointENU
 from ump.core.world_store import WorldStore
 from ump.interfaces import DronePlugin, L0_REQUIRED_SKILLS, ProgressCallback
@@ -45,7 +45,7 @@ class SimDroneConfig(BaseModel):
 class SimDroneAdapter(DronePlugin):
     drone_id = "uav_1"
 
-    def __init__(self, *, clock: SimClock | None = None, world_store: WorldStore | None = None) -> None:
+    def __init__(self, *, clock: ClockProvider | None = None, world_store: WorldStore | None = None) -> None:
         self.bind_telemetry(clock=clock, world_store=world_store)
         self._http: httpx.AsyncClient | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -54,7 +54,7 @@ class SimDroneAdapter(DronePlugin):
         self._payload_handler: PayloadCallback | None = None
         self._signals: dict[str, set[asyncio.Queue[Signal]]] = defaultdict(set)
 
-    def bind_telemetry(self, *, clock: SimClock | None = None, world_store: WorldStore | None = None) -> None:
+    def bind_telemetry(self, *, clock: ClockProvider | None = None, world_store: WorldStore | None = None) -> None:
         self._clock = clock if clock is not None else SimClock(extrapolate=True)
         self._world_store = world_store
 
@@ -223,7 +223,8 @@ class SimDroneAdapter(DronePlugin):
                     first_frame = True
                     async for message in socket:
                         frame = json.loads(message)
-                        self._clock.update(frame["sim_time"], frame["time_scale"])
+                        if isinstance(self._clock, SimClock):
+                            self._clock.update(frame["sim_time"], frame["time_scale"])
                         state = next((item for item in frame["drones"] if item["drone_id"] == self.drone_id), None)
                         if state is None:
                             continue
@@ -303,17 +304,48 @@ class SimDroneAdapter(DronePlugin):
         return frame.fleet_to_enu(point)
 
     def _command_params(self, skill: str, params: dict[str, Any]) -> dict[str, Any]:
-        params = dict(params)
-        if skill == "GOTO":
-            point = self._convert_point(PointENU.model_validate(params), to_wire=True)
-            params.update(point.model_dump(exclude_none=True))
-        elif skill in {"TAKEOFF", "RTL"}:
-            altitude_key = "altitude" if skill == "TAKEOFF" else "return_altitude"
-            if params.get(altitude_key) is not None:
+        # 保留旧 L0 输入的 Pydantic 校验和数值字符串兼容性。
+        if skill == "GOTO" and not {"x", "y", "z"} <= params.keys():
+            PointENU.model_validate(params)
+        altitude_key = {"TAKEOFF": "altitude", "RTL": "return_altitude"}.get(skill)
+        if altitude_key is not None and (altitude := params.get(altitude_key)) is not None:
+            params = {**params, altitude_key: PointENU(x=0, y=0, z=altitude).z}
+        return self._convert_fields(params, to_wire=True)
+
+    def _convert_fields(self, fields: dict[str, Any], *, to_wire: bool) -> dict[str, Any]:
+        converted = {}
+        for name, value in fields.items():
+            if name in {"polygon", "geofence_polygon", "vertices"} and isinstance(value, (list, tuple)) and all(
+                isinstance(pair, (list, tuple)) and len(pair) == 2
+                and all(isinstance(axis, (int, float)) and not isinstance(axis, bool) for axis in pair)
+                for pair in value
+            ):
+                points = (self._convert_point(PointENU(x=x, y=y, z=0), to_wire=to_wire) for x, y in value)
+                converted[name] = [[point.x, point.y] for point in points]
+            elif name in {"altitude", "return_altitude", "cruise_altitude", "target_altitude"} and (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+            ):
                 pose = self.get_latest_state().pose
-                target = PointENU(x=pose.x, y=pose.y, z=params[altitude_key])
-                params[altitude_key] = self._convert_point(target, to_wire=True).z
-        return params
+                if not to_wire:
+                    pose = self._convert_point(pose, to_wire=True)
+                converted[name] = self._convert_point(
+                    PointENU(x=pose.x, y=pose.y, z=value), to_wire=to_wire,
+                ).z
+            else:
+                converted[name] = self._convert_nested(value, to_wire=to_wire)
+        if {"x", "y", "z"} <= fields.keys():
+            point = self._convert_point(PointENU.model_validate(fields), to_wire=to_wire)
+            converted.update(point.model_dump(exclude_none=to_wire))
+        return converted
+
+    def _convert_nested(self, value: Any, *, to_wire: bool) -> Any:
+        if isinstance(value, PointENU):
+            return self._convert_point(value, to_wire=to_wire).model_dump(exclude_none=to_wire)
+        if isinstance(value, dict):
+            return self._convert_fields(value, to_wire=to_wire)
+        if isinstance(value, (list, tuple)):
+            return type(value)(self._convert_nested(child, to_wire=to_wire) for child in value)
+        return value
 
     async def _query(self, cmd_id: str) -> dict[str, Any] | None:
         response = await self._client().get(f"{self._drone_path}/skills/{quote(cmd_id, safe='')}")
@@ -350,9 +382,8 @@ class SimDroneAdapter(DronePlugin):
                 record = await self._wait_for_terminal(cmd_id, signals, progress_cb, indefinite=indefinite)
             # drone_id 用于 WS 分发，HTTP 和 WS 返回同一份指令记录。
             record = {key: value for key, value in record.items() if key != "drone_id"}
-            if record.get("result", {}).get("pose") is not None:
-                pose = self._convert_point(PointENU.model_validate(record["result"]["pose"]), to_wire=False)
-                record = {**record, "result": {**record["result"], "pose": pose.model_dump()}}
+            if "result" in record:
+                record["result"] = self._convert_fields(record["result"], to_wire=False)
             if record["status"] == "SUCCEEDED":
                 await progress_cb(1.0)
             return record

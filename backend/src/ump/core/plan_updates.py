@@ -49,6 +49,11 @@ def patch_candidate(
         candidate.nodes.pop(node_id, None)
     for node_id in set(preempted) - replaced:
         candidate.nodes[node_id].status = "PREEMPTED"
+    # 只改回环边，无需中断当前指令。同一版本的候选图仍须通过校验。
+    for node_id, target_id in patch.loop_target_updates.items():
+        if node_id not in candidate.nodes:
+            raise ValueError(f"回环更新节点 {node_id} 不存在")
+        candidate.nodes[node_id].loop_target_node_id = target_id
     # 同 ID 替换保留了依赖名，原有后继仍须由补丁显式接管。
     skipped = skip_dependents(candidate, preempted, replaced=replaced, previous_nodes=graph.nodes)
     for node in candidate.nodes.values():
@@ -86,7 +91,7 @@ def loop_path(graph: PlanGraph, start_id: str, tail: PlanNode) -> list[PlanNode]
     path: list[PlanNode] = []
     while queue:
         node = graph.nodes[queue.popleft()]
-        if node.node_type == "SKILL" and node.drone_id == tail.drone_id:
+        if node.node_type == "SKILL" and node.drone_id == tail.drone_id and node.repeat_in_loop:
             path.append(node)
         for child in sorted(children[node.node_id] - visited):
             visited.add(child)

@@ -16,11 +16,12 @@ export type MapSceneSnapshot = {
   drones: Drone[]; targets: Target[]; plan: PlanGraph | null; tracks: Record<string, PointENU[]>;
   coverage?: World['blackboard'];
   layers: Layers; selection: EntitySelection; theme: 'dark' | 'light'; tool: DrawTool;
+  followDroneId: string | null;
+  selectedRoute?: PointENU[];
   draft: PointENU[]; contextPoint: PointENU | null;
 };
 export interface MapEngineCallbacks {
   onFailure?(error: unknown): void;
-  onBasemapChange?(basemap: Basemap): void;
   onCursorMove(info: CursorInfo): void;
   onCameraChange(info: CameraInfo): void;
   onSelectEntity(kind: EntityKind, id: string | null): void;
