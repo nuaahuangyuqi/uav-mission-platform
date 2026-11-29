@@ -1,4 +1,4 @@
-from math import dist
+from math import dist, pi
 from typing import Any
 
 import numpy as np
@@ -104,6 +104,79 @@ def test_camera_captures_at_most_one_frame_per_tick_and_encodes_on_demand(
         assert first.depth_jpeg.startswith(b"\xff\xd8")
         assert first.rgb_jpeg is first.rgb_jpeg
         assert sizes == [(120, 160, 3), (120, 160)]
+    finally:
+        fleet.close()
+
+
+def test_gui_camera_pauses_and_rtl_moves_without_waiting_for_yaw() -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    # 使用 DIRECT 运行物理测试，仅开启 GUI 对应的采集调度策略。
+    fleet.gui = True
+    drone = fleet.drones["uav_1"]
+    simulation = Simulation(fleet, camera.Camera(45), camera_hz=3)
+    try:
+        simulation.step()
+        first = simulation.image(drone.drone_id)
+        for _ in range(CONTROL_HZ):
+            simulation.step()
+        assert simulation.image(drone.drone_id) is first
+        assert simulation.image(drone.drone_id, refresh=True) is first
+        simulation.step()
+        assert simulation.image(drone.drone_id).timestamp > first.timestamp
+        assert not simulation.snapshot().coverage_packets
+
+        p.resetBasePositionAndOrientation(
+            drone.body, (3.0, 0, fleet.ground_offset + 1.5),
+            p.getQuaternionFromEuler((0, 0, pi)), physicsClientId=fleet.client,
+        )
+        simulation.step()
+        assert abs(drone.yaw) > 3.0
+        start_x = drone.position[0]
+        fleet.execute(drone.drone_id, "rtl-away", "RTL", {})
+        assert drone.motion is not None and drone.motion.waypoints[0][:2] == drone.home[:2]
+        cached = simulation.image(drone.drone_id)
+        for _ in range(CONTROL_HZ // 2):
+            simulation.step()
+        assert drone.position[0] < start_x - 0.15
+        assert simulation.image(drone.drone_id) is cached
+        assert not simulation.snapshot().coverage_packets
+        simulation.image(drone.drone_id, refresh=True)
+        for _ in range(CONTROL_HZ // 2):
+            simulation.step()
+        assert simulation.image(drone.drone_id).timestamp > cached.timestamp
+        assert not simulation.snapshot().coverage_packets
+    finally:
+        fleet.close()
+
+
+def test_live_preview_accelerates_frames_without_extra_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    fleet = Fleet(load_scene(None), ["uav_1", "uav_2"])
+    rgbd = camera.Camera(45)
+    simulation = Simulation(fleet, rgbd, camera_hz=3, preview_hz=8)
+    capture = rgbd.capture
+    samples: list[tuple[int, bool]] = []
+
+    def track(*args: Any, observe: bool = True) -> Any:
+        samples.append((fleet.tick, observe))
+        return capture(*args, observe=observe)
+
+    monkeypatch.setattr(rgbd, "capture", track)
+    try:
+        for _ in range(CONTROL_HZ):
+            simulation.step()
+        samples.clear()
+        timestamps = {key: set() for key in fleet.drones}
+        for _ in range(CONTROL_HZ):
+            simulation.image("uav_1", refresh=True)
+            simulation.image("uav_1", refresh=True)  # RGB 和深度请求共用渲染。
+            simulation.step()
+            for key, history in timestamps.items():
+                history.add(simulation.image(key).timestamp)
+
+        assert len(timestamps["uav_1"]) >= 8
+        assert len(timestamps["uav_2"]) == 4  # 原有帧加 3 次后台观测。
+        assert sum(observe for _, observe in samples) == 6
+        assert len({tick for tick, _ in samples}) == len(samples)
     finally:
         fleet.close()
 

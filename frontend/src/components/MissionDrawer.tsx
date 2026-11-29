@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import type { DrawTool } from '../map/types';
 import { exportPreset, parsePreset } from '../state/usePresets';
 import type { Preset, TaskSetup, usePresets } from '../state/usePresets';
-import type { Config, Drone, Issue, Plugin, Selection, SpatialTaskItem, Validation } from '../types';
+import type { Config, Drone, Frame, Issue, Plugin, Selection, SpatialTaskItem, Validation } from '../types';
 import { droneStatusLabel, online } from '../utils/labels';
 import { PluginPicker, ValidationView } from './Dialogs';
 import DroneCapabilities from './DroneCapabilities';
@@ -62,7 +62,9 @@ function PresetsPanel({ presets, setup, load, disabled }: {
 
 type Props = {
   open: boolean; close: () => void; location: DrawerLocation; navigate: (location: DrawerLocation) => void;
-  task?: Plugin; tasks: Plugin[]; taskValue: Config; setTask: (value: Config) => void; pickTask: (id: string) => void;
+  task?: Plugin; taskId: string; tasks: Plugin[]; mode: Frame['mode']; taskCompatible: boolean;
+  taskValue: Config; setTask: (value: Config) => void; pickTask: (id: string) => void;
+  refreshPlugins: () => void; loadingPlugins: boolean;
   planner?: Plugin; planners: Plugin[]; plannerValue: Config; setPlanner: (value: Config) => void; pickPlanner: (id: string) => void;
   monitors: Selection[]; monitorOptions: Plugin[]; setMonitors: Dispatch<SetStateAction<Selection[]>>;
   drones: Drone[]; selectedDrones: string[]; toggleDrone: (id: string) => void; refresh: () => void;
@@ -79,6 +81,7 @@ export default function MissionDrawer(p: Props) {
   const fleetStep = section === 'fleet' || section === 'planner' || section === 'monitor';
   const current = fleetStep ? 'fleet' : section;
   const editable = !p.running && !p.busy;
+  const modeLabel = p.mode === 'indoor' ? '室内 ENU' : '室外 WGS84';
   const fieldTitles = Object.assign({}, ...[p.task, p.planner, ...p.monitorOptions]
     .map(plugin => plugin && schemaFieldTitles(plugin.config_json_schema)));
   useEffect(() => {
@@ -97,10 +100,26 @@ export default function MissionDrawer(p: Props) {
       <button key={id} aria-current={current === id ? 'step' : undefined}
         className={current === id ? 'selected' : ''} onClick={() => p.navigate({ section: id })}>{name}</button>)}</nav>
     <div className="mission-scroll">
-      <fieldset className="setup-fields" disabled={!editable} hidden={current !== 'task'}>
-        <section className="setup-section" id="setup-task" tabIndex={-1}>
+      <section className="setup-section" id="setup-task" tabIndex={-1} hidden={current !== 'task'}>
           <h3>任务类型与几何</h3>
-          <PluginPicker options={p.tasks} selected={p.task?.id ?? ''} onSelect={p.pickTask} empty="当前场地没有可用任务插件。" />
+          <div className="task-plugin-picker">
+            <div className="section-head"><b>已加载 {p.tasks.length} 个任务插件</b>
+              <button type="button" disabled={p.loadingPlugins || p.running} onClick={p.refreshPlugins}>
+                {p.loadingPlugins ? '正在刷新…' : '刷新插件列表'}</button></div>
+            <label className="field">任务插件<select id="task-plugin-select" value={p.taskId} disabled={p.running}
+              onChange={event => p.pickTask(event.target.value)}>
+              <option value="" disabled>选择任务插件</option>
+              {p.taskId && !p.task && <option value={p.taskId} disabled>{p.taskId}（未加载）</option>}
+              {p.tasks.map(plugin => {
+                const supported = !plugin.supported_modes.length || plugin.supported_modes.includes(p.mode);
+                return <option key={plugin.id} value={plugin.id} disabled={!supported}>
+                  {plugin.name || plugin.id}{supported ? '' : '（不支持' + modeLabel + '）'}</option>;
+              })}
+            </select></label>
+            {p.task && !p.taskCompatible && <p className="danger-text">当前任务插件不支持{modeLabel}，请选择其他插件或切换场地。</p>}
+            <small>规划器 {p.planner?.name || p.planner?.id || (p.filtering ? '查询中' : '待选择')}</small>
+          </div>
+          <fieldset className="setup-fields" disabled={!editable}>
           <div className="field-row">
             {p.schemaFields.map(field => <button key={field.name} onClick={() => p.drawInto(field.shape === 'polygon' ? 'area' : 'point', field.name)}>
               <Icon name="draw" />标绘{field.label}</button>)}
@@ -111,9 +130,9 @@ export default function MissionDrawer(p: Props) {
             {p.hasSchemaGeometry && <p className="muted">默认编译会用外部任务项替代表单生成的几何。清空外部项后可使用表单几何，最终结果以预检为准。</p>}
             <ul>{p.items.map(item => <li key={item.item_id}><button onClick={() => p.focusItem(item.item_id)}>{item.item_id}</button></li>)}</ul>
           </section>}
-          {p.task && <SchemaForm plugin={p.task} value={p.taskValue} onChange={p.setTask} idPrefix="task-config" />}
-        </section>
-      </fieldset>
+          {p.taskCompatible && p.task && <SchemaForm key={p.task.id} plugin={p.task} value={p.taskValue} onChange={p.setTask} idPrefix="task-config" />}
+          </fieldset>
+      </section>
       <fieldset className="setup-fields" disabled={!editable} hidden={!fleetStep}>
         <section className="setup-section" id="setup-fleet" tabIndex={-1}>
           <div className="section-head"><h3>参与机群</h3><button onClick={p.refresh}>刷新遥测</button></div>

@@ -381,7 +381,12 @@ class Fleet:
             height = max(min(z, self.max_alt), requested_height)
             if z == 0 and dist((x, y), (home_x, home_y)) > POSITION_TOLERANCE:
                 height = max(height, min(GROUND_TRANSFER_ALTITUDE, self.max_alt))
-            route = [(x, y, height), (home_x, home_y, height), drone.home]
+            route = []
+            if abs(z - height) > POSITION_TOLERANCE:
+                route.append((x, y, height))
+            if height > 0:
+                route.append((home_x, home_y, height))
+            route.append(drone.home)
             motion.yaw = drone.home_yaw
         elif skill == "LAND":
             Params.model_validate(params)
@@ -442,6 +447,9 @@ class Fleet:
             if motion.motors_off:
                 return np.zeros(4)
         target_pos, target_vel, yaw = self._reference(drone)
+        if motion is not None and motion.skill == "RTL":
+            # 姿态控制器在相差恰好 π 时旋转误差趋近于零，分段给偏航参考，平移可同时开始。
+            yaw = drone.yaw + float(np.clip(angle(yaw - drone.yaw), -1.0, 1.0))
         state = drone.observation
         position_error = target_pos - state[:3]
         velocity_error = target_vel - state[10:13]
@@ -518,7 +526,8 @@ class Fleet:
                 hit[2] == self.ground for hit in contacts
             )
         else:
-            arrived = near and slow and aligned
+            # RTL 的升高段只等位置和速度稳定，进近点仍在下降前校准返航航向。
+            arrived = near and slow and (aligned or (motion.skill == "RTL" and len(motion.waypoints) > 2))
         if arrived and (not departing or separated):
             motion.waypoints.popleft()
             if not motion.waypoints:

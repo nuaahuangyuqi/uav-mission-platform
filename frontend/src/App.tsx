@@ -41,6 +41,9 @@ type RunContext = { id: string; frame: Frame; mapId?: string; items: SpatialTask
 const runContextKey = 'ump-run-context';
 const EMPTY_SELECTION: EntitySelection = { kind: 'none', id: null };
 const boundedAlt = (frame: Frame) => Math.min(frame.max_alt, Math.max(frame.min_alt, 3));
+const needsFastTelemetry = (drone: Drone) => online(drone) && (
+  ['EXECUTING', 'RTL', 'HOVERING'].includes(drone.status) || drone.pose.z > .05 || !!drone.active_cmd_id
+);
 function isPoint(value: unknown): value is PointENU {
   return !!value && typeof value === 'object' && 'x' in value && 'y' in value && 'z' in value &&
     [value.x, value.y, value.z].every(Number.isFinite);
@@ -58,6 +61,8 @@ export default function App() {
   const presets = usePresets();
   const [registry] = useState(makeRegistry);
   const [plugins, setPlugins] = useState(initialGroups);
+  const [loadingPlugins, setLoadingPlugins] = useState(false);
+  const pluginsRequest = useRef(false);
   const [filtered, setFiltered] = useState<{ taskId: string; mode: Frame['mode']; groups: PluginGroups }>();
   const [taskId, setTaskId] = useState(saved.task_plugin_id ?? '');
   const [taskValue, setTaskValue] = useState<Config>(saved.task_config ?? {});
@@ -119,6 +124,7 @@ export default function App() {
   const header = useRef<HTMLElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const refreshSequence = useRef(0);
+  const pendingRefresh = useRef<{ generation: number; result: Promise<Drone[]> }>();
   const fitNext = useRef(false);
   const run = useRun();
   const baseFrame = activeMap?.frame ?? inline;
@@ -132,13 +138,15 @@ export default function App() {
   const canReturn = run.running || (run.log.state === 'ABORTED' && !busy && restDrones.some(canRecover));
   const targets = useMemo(() => Object.values(run.world?.targets ?? {}), [run.world]);
   const obstacles = activeMap?.obstacles ?? [];
-  const availableTasks = plugins.task.filter(plugin => !plugin.supported_modes.length || plugin.supported_modes.includes(frame.mode));
-  const task = availableTasks.find(plugin => plugin.id === taskId);
+  const task = plugins.task.find(plugin => plugin.id === taskId);
+  const taskCompatible = !!task && (!task.supported_modes.length || task.supported_modes.includes(frame.mode));
   const filterMatches = filtered?.taskId === task?.id && filtered?.mode === frame.mode;
-  const compatible = filterMatches ? filtered!.groups : initialGroups;
-  const filtering = !!task && !filterMatches;
+  const compatible = taskCompatible && filterMatches ? filtered!.groups : initialGroups;
+  const filtering = taskCompatible && !filterMatches;
   const planner = compatible.planner.find(plugin => plugin.id === plannerId);
-  const schemaFields = useMemo(() => task ? geometryFields(task.config_json_schema) : [], [task]);
+  const currentPlannerId = useRef(plannerId);
+  currentPlannerId.current = plannerId;
+  const schemaFields = useMemo(() => taskCompatible ? geometryFields(task!.config_json_schema) : [], [task, taskCompatible]);
   const mappedItems = useMemo<SpatialTaskItem[]>(() => schemaFields.flatMap<SpatialTaskItem>(field => {
     const value = taskValue[field.name];
     if (field.shape === 'point' && isPoint(value)) return [{ item_id: field.label, kind: 'point', geometry: [value] }];
@@ -156,6 +164,8 @@ export default function App() {
     [items, selectedDrones, taskId, taskValue, plannerId, plannerValue, monitors]);
   const alignmentPending = Object.entries(transformOf(baseFrame)).some(([key, value]) => value !== alignment[key as keyof FleetTransform]);
   const validationKey = useMemo(() => JSON.stringify([activeMap?.map_id, frame, alignment, setup]), [activeMap?.map_id, frame, alignment, setup]);
+  const currentValidationKey = useRef(validationKey);
+  currentValidationKey.current = validationKey;
   const validation = checked?.key === validationKey ? checked.result : null;
   const sceneItems = useMemo(() => run.running ? runItems : [...items, ...mappedItems,
     ...(diagnosticItem && !items.some(item => item.item_id === diagnosticItem.item_id) &&
@@ -191,18 +201,44 @@ export default function App() {
     const ids = next.filter(online).map(drone => drone.drone_id);
     if (!chosenOnce.current && ids.length) { chosenOnce.current = true; setSelectedDrones(ids); }
   }
-  async function refresh(announce = false) {
-    const id = ++refreshSequence.current;
+  function requestDrones() {
+    const generation = refreshSequence.current;
+    const result = api.drones().then(drones => {
+      if (generation === refreshSequence.current) updateDrones(drones);
+      return drones;
+    }).finally(() => { pendingRefresh.current = undefined; });
+    return pendingRefresh.current = { generation, result };
+  }
+  async function refresh(announce = false): Promise<Drone[] | undefined> {
+    const generation = refreshSequence.current;
     try {
-      const result = await api.drones();
-      if (id === refreshSequence.current) {
-        updateDrones(result);
-        if (announce) notify('已刷新机群遥测');
+      let request = pendingRefresh.current ?? requestDrones();
+      if (request.generation !== generation) {
+        // 地图切换时让旧请求先结束，同一时刻最多一个 GET /api/drones。
+        await request.result.catch(() => undefined);
+        if (generation !== refreshSequence.current) return;
+        request = pendingRefresh.current ?? requestDrones();
       }
+      const result = await request.result;
+      if (generation !== refreshSequence.current) return;
+      if (announce) notify('已刷新机群遥测');
+      return result;
     } catch (reason) { if (announce) failed(reason); }
   }
+  async function refreshPlugins() {
+    if (pluginsRequest.current) return;
+    pluginsRequest.current = true;
+    setLoadingPlugins(true);
+    try {
+      const next = await api.plugins();
+      setFiltered(undefined);
+      setChecked(undefined);
+      setPlugins(next);
+    } catch (reason) { failed(reason); }
+    finally { pluginsRequest.current = false; setLoadingPlugins(false); }
+  }
   useEffect(() => {
-    api.plugins().then(setPlugins).catch(failed);
+    void refreshPlugins();
     api.maps().then(setMaps).catch(failed);
     const map = api.activeMap().then(active => {
       setActiveMap(active);
@@ -230,28 +266,34 @@ export default function App() {
       run.begin(id, ids.length ? ids : undefined, status);
     }).catch(failed).finally(() => setRestoring(false));
   }, []);
+  const fastTelemetry = restDrones.some(needsFastTelemetry);
   useEffect(() => {
     if (run.running) { refreshSequence.current++; return; }
     if (runFrame && run.id) setTelemetryFrame(runFrame);
-    void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 2000);
-    return () => clearInterval(timer);
-  }, [run.running]);
-  useEffect(() => {
-    if (task || !plugins.task.length) return;
-    const next = plugins.task.find(plugin => !plugin.supported_modes.length || plugin.supported_modes.includes(frame.mode));
-    if (next?.id !== taskId) {
-      setTaskId(next?.id ?? '');
-      setTaskValue({});
+    const interval = fastTelemetry ? 240 : 2000;
+    let disposed = false;
+    let timer: number;
+    async function poll() {
+      const started = performance.now();
+      await refresh();
+      if (!disposed) timer = window.setTimeout(poll, Math.max(0, interval - (performance.now() - started)));
     }
-  }, [plugins, frame.mode, taskId, task]);
+    void poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [run.running, fastTelemetry]);
   useEffect(() => {
-    if (!task) return;
+    // 仅给空选择设默认值，已选择或从预设载入的任务由操作员控制。
+    if (taskId) return;
+    const next = plugins.task.find(plugin => !plugin.supported_modes.length || plugin.supported_modes.includes(frame.mode));
+    if (next) setTaskId(next.id);
+  }, [plugins, frame.mode, taskId]);
+  useEffect(() => {
+    if (!task || !taskCompatible) return;
     const controller = new AbortController();
     const mode = frame.mode;
     api.plugins(task.id, mode, controller.signal).then(result => {
       if (controller.signal.aborted) return;
-      if (!result.planner.some(plugin => plugin.id === plannerId)) {
+      if (!result.planner.some(plugin => plugin.id === currentPlannerId.current)) {
         setPlannerId(result.planner[0]?.id ?? '');
         setPlannerValue({});
       }
@@ -263,7 +305,7 @@ export default function App() {
       failed(reason);
     });
     return () => controller.abort();
-  }, [task, frame.mode]);
+  }, [task, taskCompatible, frame.mode]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('ump-theme', theme); }, [theme]);
   useEffect(() => {
     const measure = () => setSafeTop(Math.ceil(header.current!.getBoundingClientRect().bottom) + 8);
@@ -407,6 +449,7 @@ export default function App() {
     editAirspace(previous => ({ ...previous, no_fly_zones: previous.no_fly_zones.filter((_, current) => current !== index) }));
   }
   async function showActiveMap(active: ExternalMap, fit: boolean) {
+    refreshSequence.current++;
     fitNext.current = fit;
     setActiveMap(active);
     setAlignment(transformOf(active.frame));
@@ -480,10 +523,21 @@ export default function App() {
     chosenOnce.current = true; setSelectedDrones(next.drone_ids);
     setSelection(EMPTY_SELECTION); setChecked(undefined);
   }
+  function pickTask(id: string) {
+    if (id === taskId || run.running) return;
+    exitDrawing();
+    setChecked(undefined);
+    setFiltered(undefined);
+    setPlannerId('');
+    setPlannerValue({});
+    setTaskId(id);
+    setTaskValue({});
+  }
   function connect(body: ConnectRequest) {
     void mapAction(async () => {
       refreshSequence.current++;
       await api.connect(body);
+      refreshSequence.current++;
       if (activeMap) setTelemetryFrame(activeMap.frame);
       await refresh();
       notify('机群连接已更新');
@@ -508,6 +562,7 @@ export default function App() {
     if (alignmentPending) issues.push({ code: 'ALIGNMENT_PENDING', location: 'frame.fleet_transform', message: '请先应用机群对齐。' });
     if (tool !== 'select') issues.push({ code: 'DRAW_PENDING', location: 'items', message: '请先完成或退出当前标绘。' });
     if (!task) issues.push({ code: 'NO_TASK', location: 'task_plugin_id', message: '请选择任务插件。' });
+    else if (!taskCompatible) issues.push({ code: 'INCOMPATIBLE_TASK_MODE', location: 'task_plugin_id', message: '该任务插件不支持当前场地模式。' });
     if (!planner) issues.push({ code: 'NO_PLANNER', location: 'planner_plugin_id', message: '请选择兼容规划器。' });
     if (!selectedDrones.length) issues.push({ code: 'NO_ASSIGNED_DRONES', location: 'drone_ids', message: '请至少选择一架无人机。' });
     navigate({ section: 'result' });
@@ -521,14 +576,14 @@ export default function App() {
     setBusy(true);
     try {
       const result = await api.validate(missionBody());
-      setChecked({ key, result });
+      if (currentValidationKey.current === key) setChecked({ key, result });
     } catch (reason) {
       const result = reason instanceof ApiError && reason.validation ? reason.validation :
         { ok: false, issues: [{ code: 'PRECHECK_REQUEST', location: '', message: errorText(reason) }], skill_mapping: {} };
-      setChecked({ key, result });
+      if (currentValidationKey.current === key) setChecked({ key, result });
     } finally {
       setBusy(false);
-      setLocation({ section: 'result', focusIssue: true });
+      if (currentValidationKey.current === key) setLocation({ section: 'result', focusIssue: true });
     }
   }
   function requestLaunch() {
@@ -579,7 +634,9 @@ export default function App() {
     }
     if (mode !== 'RTL' || !canReturn) return;
     await mapAction(async () => {
-      const hovering = (await api.drones()).filter(canRecover);
+      const fleet = await refresh();
+      if (!fleet) throw new ApiError('暂时无法读取返航机群状态。');
+      const hovering = fleet.filter(canRecover);
       const results = await Promise.allSettled(hovering.map(drone => api.recoverDrone(drone.drone_id, 'RTL')));
       await refresh();
       if (!hovering.length) {
@@ -769,8 +826,9 @@ export default function App() {
     {toast && <aside className={'toast ' + (toast.warn ? 'warn' : '')} role="status"><span>{toast.text}</span>
       <button aria-label="关闭提示" onClick={() => setToast(undefined)}>×</button></aside>}
     <MissionDrawer open={drawer} close={() => setDrawer(false)} location={location} navigate={navigate}
-      task={task} tasks={availableTasks} taskValue={taskValue} setTask={setTaskValue}
-      pickTask={id => { if (id !== taskId) { exitDrawing(); setFiltered(undefined); setTaskId(id); setTaskValue({}); } }}
+      task={task} taskId={taskId} tasks={plugins.task} mode={frame.mode} taskCompatible={taskCompatible}
+      taskValue={taskValue} setTask={setTaskValue} pickTask={pickTask}
+      refreshPlugins={() => void refreshPlugins()} loadingPlugins={loadingPlugins}
       planner={planner} planners={compatible.planner} plannerValue={plannerValue} setPlanner={setPlannerValue}
       pickPlanner={id => { if (id !== plannerId) { setPlannerId(id); setPlannerValue({}); } }}
       monitors={monitors} monitorOptions={compatible.monitor} setMonitors={setMonitors}

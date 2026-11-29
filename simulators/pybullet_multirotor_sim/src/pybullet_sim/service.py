@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
+from math import dist
 from queue import Empty, SimpleQueue
 from threading import Lock
 from typing import Any, Literal
@@ -12,10 +13,12 @@ from fastapi import FastAPI, HTTPException, Response, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from .camera import Camera, CameraFrame
-from .flight import CONTROL_HZ, BusyDrone, Fleet
+from .flight import CONTROL_HZ, BusyDrone, Drone, Fleet, angle
+from .scene import XYZ
 from .wire import CACHE_LIMIT, CommandId, DroneConfiguration, EmergencyRequest, ExecuteRequest, FleetConfiguration
 
 TELEMETRY_PERIOD = 1 / 5
+DEFAULT_PREVIEW_HZ = 10.0
 
 
 @dataclass(frozen=True)
@@ -29,15 +32,19 @@ class Snapshot:
 
 
 class Simulation:
-    def __init__(self, fleet: Fleet, camera: Camera, *, camera_hz: float) -> None:
+    def __init__(self, fleet: Fleet, camera: Camera, *, camera_hz: float, preview_hz: float = DEFAULT_PREVIEW_HZ) -> None:
         self.fleet = fleet
         self.camera = camera
         self.camera_hz = camera_hz
+        self.preview_hz = preview_hz
         self._next_camera_tick = 1.0
+        self._next_preview_tick = 1.0
         self._requests: SimpleQueue[tuple[Callable[[], Any], Future[Any]]] = SimpleQueue()
         self._lock = Lock()
         self._snapshot = Snapshot(0, 0.0, fleet.states(), (), ())
         self._images: dict[str, CameraFrame] = {}
+        self._observation_poses: dict[str, tuple[int, XYZ, float]] = {}
+        self._preview_requests: set[str] = set()
         self._packets: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
         self._coverage: dict[str, dict[str, Any]] = {}
 
@@ -57,14 +64,26 @@ class Simulation:
         with self._lock:
             return self._snapshot
 
-    def image(self, drone_id: str) -> CameraFrame:
+    def image(self, drone_id: str, *, refresh: bool = False) -> CameraFrame:
         with self._lock:
             drone = next((state for state in self._snapshot.drones if state["drone_id"] == drone_id), None)
             if drone is None or "rgbd_camera" not in drone["payloads"]:
                 raise HTTPException(404, "该无人机没有 RGB-D 相机")
             if drone_id not in self._images:
                 raise HTTPException(503, "相机正在采集首帧")
+            if refresh:
+                self._preview_requests.add(drone_id)
             return self._images[drone_id]
+
+    def _needs_observations(self, drone: Drone) -> bool:
+        if not self.fleet.gui:
+            return True
+        if drone.motion is not None:
+            return drone.motion.skill != "RTL"
+        if drone.resting_status != "IDLE":
+            return True
+        last = self._observation_poses.get(drone.drone_id)
+        return last is not None and (dist(last[1], drone.position) > 0.03 or abs(angle(drone.yaw - last[2])) > 0.04)
 
     def step(self) -> None:
         # 接收 HTTP 操作的线程只提交请求，刚体操作及刹停回执均在物理线程完成。
@@ -85,25 +104,46 @@ class Simulation:
             key: frame for key, frame in self._images.items()
             if key in attached and frame.timestamp > attached[key].configured_tick / CONTROL_HZ
         }
-        for key in self._coverage.keys() - images.keys():
+        for key in self._observation_poses.keys() - images.keys():
+            del self._observation_poses[key]
+        observing = {key for key, drone in attached.items() if self._needs_observations(drone)}
+        for key in self._coverage.keys() - (images.keys() & observing):
             del self._coverage[key]
+        missing = attached.keys() - images.keys()
+        if not observing:
+            self._next_camera_tick = fleet.tick
+        due = observing if fleet.tick >= self._next_camera_tick else set()
+        # 后台观测优先，预览只占空余时隙。两种请求同机时共享本次渲染。
+        with self._lock:
+            self._preview_requests.intersection_update(attached)
+            key = None
+            if missing:
+                key = next(key for key in attached if key in missing)
+            elif due:
+                key = min((key for key in attached if key in due), key=lambda key: self._observation_poses[key][0])
+            elif self._preview_requests and fleet.tick >= self._next_preview_tick:
+                key = min(self._preview_requests, key=lambda key: images[key].timestamp)
+                self._next_preview_tick = fleet.tick + CONTROL_HZ / self.preview_hz
+            if key is not None:
+                self._preview_requests.discard(key)
         client = fleet.client
-        if not attached or len(images) < len(attached):
-            self._next_camera_tick = min(self._next_camera_tick, fleet.tick)
-        if attached and client is not None and fleet.tick >= self._next_camera_tick:
-            # 全机共享采集时隙，优先没有首帧或最久未更新的相机。
-            drone = attached[min(attached, key=lambda key: images[key].timestamp if key in images else -1.0)]
+        if key is not None and client is not None:
+            drone = attached[key]
+            observe = key in observing and (key in missing or key in due)
             position = tuple(map(float, drone.observation[:3]))
-            frame, packets = self.camera.capture(client, position, drone.yaw, fleet.sim_time)
-            images[drone.drone_id] = frame
+            frame, packets = self.camera.capture(client, position, drone.yaw, fleet.sim_time, observe=observe)
+            images[key] = frame
+            if key in missing or observe:
+                self._observation_poses[key] = (fleet.tick, drone.position, drone.yaw)
+            if observe:
+                interval = max(1.0, CONTROL_HZ / self.camera_hz / len(observing))
+                self._next_camera_tick = max(fleet.tick + 1, self._next_camera_tick + interval)
             for packet in packets:
                 entry = {"drone_id": drone.drone_id, "packet": packet}
                 if packet["type"] == "camera_coverage":
                     self._coverage[drone.drone_id] = entry
                 else:
                     self._packets.append((fleet.tick, entry))
-            interval = max(1.0, CONTROL_HZ / self.camera_hz / len(attached))
-            self._next_camera_tick = max(fleet.tick + 1, self._next_camera_tick + interval)
         snapshot = Snapshot(
             fleet.tick, fleet.sim_time, fleet.states(), tuple(fleet.events), tuple(self._packets),
             tuple(self._coverage.values()),
@@ -155,7 +195,7 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
 
     @app.get("/drones/{drone_id}/camera/{kind}")
     async def camera_image(drone_id: str, kind: Literal["rgb", "depth"]) -> Response:
-        image = sim.image(drone_id)
+        image = sim.image(drone_id, refresh=True)
         return Response(image.rgb_jpeg if kind == "rgb" else image.depth_jpeg, media_type="image/jpeg",
                         headers={"Cache-Control": "no-store", "X-Sim-Time": str(image.timestamp)})
 

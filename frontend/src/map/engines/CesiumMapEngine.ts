@@ -2,7 +2,9 @@ import type { BoundingSphere, Cartesian2, Cartesian3, ConstantPositionProperty, 
 import type { Drone } from '../../types';
 import { llaToEnu } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
-import { boundsPoints, DRONE_FOOTPRINT_M, entityKey, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
+import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
+import { boundsPoints, createCoverageCache, DRONE_FOOTPRINT_M, entityKey, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
+import type { Shape } from '../scene';
 import type { Basemap, EntitySelection, IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, ViewMode } from '../types';
 
 type Cesium = NonNullable<Window['Cesium']>;
@@ -13,14 +15,17 @@ const modelWidthMeters = 0.68444115;
 const modelLengthMeters = 0.56967190;
 const modelSkidBottom = 0.01199999824;
 const maximumZoomDistance = 250_000;
-const poseBlendMs = 150;
+const minPoseBlendMs = 180;
+const maxPoseBlendMs = 420;
+const initialPoseIntervalMs = 250;
 const aircraftKey = (id: string) => entityKey('drone', JSON.stringify(id));
 const ring = Array.from({ length: 64 }, (_, index) => {
   const angle = index * Math.PI / 32;
   return [Math.cos(angle) * DRONE_FOOTPRINT_M * .9, Math.sin(angle) * DRONE_FOOTPRINT_M * .9];
 });
 type Aircraft = {
-  from: PointENU; to: PointENU; pose: PointENU; startedAt: number;
+  from: PointENU; to: PointENU; pose: PointENU; startedAt: number; blendMs: number;
+  lastSample: Drone; lastSampleAt: number; sampleIntervalMs: number;
   position: ConstantPositionProperty; rotation: ConstantProperty;
   stem: Polyline; footprint: Polyline; style: string;
 };
@@ -52,6 +57,9 @@ export class CesiumMapEngine implements IMapEngine {
   private modelFailures = new Set<string>();
   private labelImages = new Map<string, HTMLCanvasElement>();
   private shapeSignatures = new Map<string, string>();
+  private readCoverage = createCoverageCache();
+  private drawnCoverage?: Shape[];
+  private coverageEntities = new Map<string, { shape: Shape; entity: Entity }>();
   private aircraftLines!: PolylineCollection;
   private aircraft = new Map<string, Aircraft>();
   private movingAircraft = new Set<string>();
@@ -123,6 +131,7 @@ export class CesiumMapEngine implements IMapEngine {
     const viewer = this.viewer;
     if (!viewer) return;
     const first = !this.scene;
+    const sampledAt = performance.now();
     const changed = JSON.stringify(originOf(this.scene)) !== JSON.stringify(originOf(scene));
     const themeChanged = scene.theme !== this.scene?.theme;
     this.scene = scene;
@@ -149,6 +158,7 @@ export class CesiumMapEngine implements IMapEngine {
       if (selection) this.selections.set(key, selection);
     };
     viewer.entities.suspendEvents();
+    redraw = this.syncCoverage(this.readCoverage(scene), changed) || redraw;
     for (const shape of sceneShapes(scene)) {
       if (!shape.points.length) continue;
       const id = shape.key;
@@ -207,7 +217,7 @@ export class CesiumMapEngine implements IMapEngine {
       live.add(id);
       live.add(id + '-label');
       const selected = scene.selection.kind === 'drone' && scene.selection.id === drone.drone_id;
-      redraw = this.syncAircraft(id, drone, selected, scene.layers.labels, changed) || redraw;
+      redraw = this.syncAircraft(id, drone, selected, scene.layers.labels, changed, sampledAt) || redraw;
     }
     for (const [id, aircraft] of this.aircraft) if (!droneKeys.has(id)) {
       const model = this.models.get(id);
@@ -415,20 +425,66 @@ export class CesiumMapEngine implements IMapEngine {
     viewer.scene.requestRender();
   }
 
-  private syncAircraft(id: string, drone: Drone, selected: boolean, labels: boolean, reproject: boolean) {
+  private syncCoverage(shapes: Shape[], originChanged: boolean) {
+    if (!originChanged && shapes === this.drawnCoverage) return false;
+    this.drawnCoverage = shapes;
+    const entities = this.viewer!.entities;
+    const C = this.cesium;
+    const keys = new Set<string>();
+    for (const shape of shapes) {
+      const { key, points } = shape;
+      keys.add(key);
+      const previous = this.coverageEntities.get(key);
+      if (previous) {
+        const old = previous.shape.points;
+        // 矩形的两个对角点足以判别同一个覆盖块的范围。
+        if (!originChanged && [0, 2].every(i => old[i].x === points[i].x && old[i].y === points[i].y)) continue;
+        entities.remove(previous.entity);
+      }
+      const entity = entities.add({ id: key, polygon: {
+        hierarchy: new C.PolygonHierarchy(points.map(point => this.cartesian(point))),
+        material: C.Color.fromCssColorString(shape.color).withAlpha(.2),
+        perPositionHeight: true, arcType: C.ArcType.NONE,
+      } });
+      this.coverageEntities.set(key, { shape, entity });
+    }
+    for (const [key, entry] of this.coverageEntities) if (!keys.has(key)) {
+      entities.remove(entry.entity);
+      this.coverageEntities.delete(key);
+    }
+    return true;
+  }
+
+  private syncAircraft(id: string, drone: Drone, selected: boolean, labels: boolean, reproject: boolean, sampledAt: number) {
     const C = this.cesium;
     const online = drone.status !== 'OFFLINE';
     let aircraft = this.aircraft.get(id);
     if (!aircraft) {
       const { pose } = drone;
       aircraft = {
-        from: pose, to: pose, pose, startedAt: 0, style: '',
+        from: pose, to: pose, pose, startedAt: 0, style: '', blendMs: initialPoseIntervalMs,
+        lastSample: drone, lastSampleAt: sampledAt, sampleIntervalMs: initialPoseIntervalMs,
         position: new C.ConstantPositionProperty(), rotation: new C.ConstantProperty(),
         stem: this.aircraftLines.add({ id, width: 2, show: false, material: C.Material.fromType('Color') }),
         footprint: this.aircraftLines.add({ id, width: 2, loop: true, material: C.Material.fromType('Color') }),
       };
       this.aircraft.set(id, aircraft);
       reproject = true;
+    }
+    // 地图也可能因选择或相机状态重绘，只有新的遥测对象才计入到达周期。
+    if (aircraft.lastSample !== drone) {
+      const dt = sampledAt - aircraft.lastSampleAt;
+      aircraft.lastSample = drone;
+      aircraft.lastSampleAt = sampledAt;
+      if (dt > 0 && dt <= maxPoseBlendMs * 2) {
+        const observed = Math.min(maxPoseBlendMs, dt);
+        aircraft.sampleIntervalMs += (observed - aircraft.sampleIntervalMs) * .25;
+      }
+      // 低频待命切换时不把整段空闲算入平滑周期。
+      const observed = dt <= maxPoseBlendMs * 2 ? dt : aircraft.sampleIntervalMs;
+      if (!samePose(aircraft.to, drone.pose)) {
+        aircraft.blendMs = Math.min(maxPoseBlendMs, Math.max(minPoseBlendMs, observed, aircraft.sampleIntervalMs + 15));
+      }
     }
     if (reproject) {
       this.movingAircraft.delete(id);
@@ -437,7 +493,7 @@ export class CesiumMapEngine implements IMapEngine {
     } else if (!samePose(aircraft.to, drone.pose)) {
       aircraft.from = aircraft.pose;
       aircraft.to = drone.pose;
-      aircraft.startedAt = performance.now();
+      aircraft.startedAt = sampledAt;
       this.movingAircraft.add(id);
     }
     const model = this.models.get(id) ?? (online && this.mode === '3d' ? this.createModel(id) : undefined);
@@ -445,7 +501,8 @@ export class CesiumMapEngine implements IMapEngine {
       model.show = online && this.mode === '3d';
       model.color = selected ? C.Color.CYAN : C.Color.WHITE;
     }
-    const billboard = !online || !model?.ready || this.mode === '2d';
+    const flat = this.mode === '2d';
+    const billboard = flat || !online || !model?.ready;
     const label = labels ? drone.drone_id + ' · ' + drone.battery_pct.toFixed(0) + '% · ' + droneStatusLabel(drone) : '';
     const style = JSON.stringify([selected, online, billboard, this.mode, label]);
     if (aircraft.style === style) return reproject;
@@ -453,9 +510,12 @@ export class CesiumMapEngine implements IMapEngine {
     if (model?.show) model.modelMatrix = this.modelMatrix(aircraft.pose);
     const selection: EntitySelection = { kind: 'drone', id: drone.drone_id };
     const color = selected ? C.Color.CYAN : online ? C.Color.WHITE : C.Color.GRAY;
-    this.mark(id, { position: aircraft.position, billboard: { image: '/icons/uav.svg',
-      width: DRONE_FOOTPRINT_M, height: DRONE_FOOTPRINT_M, sizeInMeters: true, show: billboard,
-      color, rotation: aircraft.rotation, disableDepthTestDistance: Infinity } });
+    const size = flat ? DRONE_HEADING_MARKER_PX : DRONE_FOOTPRINT_M;
+    this.mark(id, { position: aircraft.position, billboard: {
+      image: flat ? droneHeadingMarker(online, selected) : '/icons/uav.svg',
+      width: size, height: size, sizeInMeters: !flat, show: billboard,
+      color: flat ? C.Color.WHITE : color, rotation: aircraft.rotation, disableDepthTestDistance: Infinity,
+    } });
     this.mark(id + '-label', { position: aircraft.position, billboard: label ? {
       image: this.labelPlate(id, label), pixelOffset: new C.Cartesian2(0, -34), disableDepthTestDistance: Infinity,
     } : undefined });
@@ -473,7 +533,7 @@ export class CesiumMapEngine implements IMapEngine {
     for (const id of this.movingAircraft) {
       const aircraft = this.aircraft.get(id)!;
       const { from, to } = aircraft;
-      const factor = Math.max(0, Math.min(1, (now - aircraft.startedAt) / poseBlendMs));
+      const factor = Math.max(0, Math.min(1, (now - aircraft.startedAt) / aircraft.blendMs));
       const yaw = from.yaw ?? 0;
       const turn = (to.yaw ?? 0) - yaw;
       // 偏航跨过 ±π 时走最短角度，模型、标签和地面投影共用同一帧位姿。

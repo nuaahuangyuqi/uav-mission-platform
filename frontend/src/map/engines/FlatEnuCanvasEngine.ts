@@ -1,12 +1,14 @@
 import { llaToEnu, enuToLla } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
-import { boundsPoints, DRONE_FOOTPRINT_M, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
+import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
+import { boundsPoints, createCoverageCache, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, EntitySelection } from '../types';
 
 const icon = (path: string) => { const image = new Image(); image.src = path; return image; };
 const origin = { x: 0, y: 0, z: 0 };
 
 export class FlatEnuCanvasEngine implements IMapEngine {
+  private readCoverage = createCoverageCache();
   readonly id = 'flat-2d';
   readonly label = '2D ENU 平面';
   private canvas?: HTMLCanvasElement;
@@ -22,7 +24,6 @@ export class FlatEnuCanvasEngine implements IMapEngine {
   private moveAt = 0;
   private hits: { path: Path2D; selection: EntitySelection }[] = [];
   private drag?: { x: number; y: number; moved: boolean };
-  private uav = icon('/icons/uav.svg');
   private target = icon('/icons/target.svg');
 
   mount(host: HTMLElement, callbacks: MapEngineCallbacks) {
@@ -42,7 +43,6 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     canvas.addEventListener('dblclick', this.double);
     canvas.addEventListener('contextmenu', this.context);
     canvas.addEventListener('wheel', this.wheel, { passive: false });
-    this.uav.onload = this.paint;
     this.target.onload = this.paint;
     this.buildGrid();
     this.resize();
@@ -51,7 +51,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
   unmount() {
     cancelAnimationFrame(this.frame);
     this.canvas?.remove();
-    this.uav.onload = this.target.onload = null;
+    this.target.onload = null;
     this.canvas = undefined;
   }
 
@@ -178,7 +178,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     if (this.grid) this.drawGrid(ctx, light);
     this.hits = [];
     if (!scene) return;
-    for (const shape of sceneShapes(scene)) {
+    for (const shape of sceneShapes(scene, this.readCoverage(scene))) {
       if (!shape.points.length) continue;
       const path = new Path2D();
       const mapped = shape.points.map(point => this.project(point));
@@ -203,10 +203,10 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       if (shape.label) this.paintLabel(ctx, mapped[0], shape.label, shape.color, false);
     }
     for (const target of scene.targets) this.marker(ctx, target.pose, target.label,
-      target.confirmed ? '#58e5a3' : '#ffc26a', this.target, { kind: 'target', id: target.target_id });
+      target.confirmed ? '#58e5a3' : '#ffc26a', { kind: 'target', id: target.target_id });
     for (const drone of scene.drones) this.marker(ctx, drone.pose,
       scene.layers.labels ? [drone.drone_id, drone.battery_pct.toFixed(0) + '%', droneStatusLabel(drone)].join(' · ') : '',
-      drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', this.uav, { kind: 'drone', id: drone.drone_id }, true);
+      drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', { kind: 'drone', id: drone.drone_id }, drone.status !== 'OFFLINE');
   }
   private buildGrid() {
     const bounds = siteGrid(this.scene?.frame);
@@ -244,28 +244,28 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     ctx.fillStyle = color; ctx.beginPath(); ctx.arc(...point, radius, 0, Math.PI * 2); ctx.fill();
   }
   private marker(ctx: CanvasRenderingContext2D, point: PointENU, label: string, color: string,
-    image: HTMLImageElement, selection: EntitySelection, drone = false) {
+    selection: EntitySelection, online = true) {
     const pixel = this.project(point);
     const [x, y] = pixel;
-    const size = drone ? DRONE_FOOTPRINT_M * this.zoom : 20;
+    const drone = selection.kind === 'drone';
+    const size = drone ? DRONE_HEADING_MARKER_PX : 20;
     const path = new Path2D();
     path.arc(x, y, Math.max(15, size / Math.SQRT2), 0, Math.PI * 2);
     this.hits.push({ path, selection });
     const selected = selection.id === this.scene?.selection.id && selection.kind === this.scene.selection.kind;
-    if (!drone) this.dot(ctx, pixel, color + '44', 14);
-    if (selected && !drone) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke(path); }
-    if (image.complete && image.naturalWidth) {
+    if (drone) {
       ctx.save();
       ctx.translate(x, y);
-      if (drone) ctx.rotate(Math.PI / 2 - (point.yaw ?? 0));
-      ctx.drawImage(image, -size / 2, -size / 2, size, size);
-      if (selected && drone) {
-        ctx.lineWidth = Math.min(1, size / 7);
-        ctx.strokeStyle = color;
-        ctx.strokeRect(-size / 2, -size / 2, size, size);
-      }
+      ctx.rotate(Math.PI / 2 - (point.yaw ?? 0));
+      ctx.drawImage(droneHeadingMarker(online, selected), -size / 2, -size / 2, size, size);
       ctx.restore();
-    } else this.dot(ctx, pixel, color, drone ? size / 2 : 5);
+    } else {
+      this.dot(ctx, pixel, color + '44', 14);
+      if (selected) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke(path); }
+      if (this.target.complete && this.target.naturalWidth) {
+        ctx.drawImage(this.target, x - size / 2, y - size / 2, size, size);
+      } else this.dot(ctx, pixel, color, 5);
+    }
     if (label) this.paintLabel(ctx, pixel, label, color, drone);
   }
   private paintLabel(ctx: CanvasRenderingContext2D, [x, y]: [number, number], text: string, color: string, plate: boolean) {

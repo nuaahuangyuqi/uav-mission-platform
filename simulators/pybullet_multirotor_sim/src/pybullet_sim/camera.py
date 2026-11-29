@@ -61,7 +61,7 @@ class Camera:
         }
 
     def capture(
-        self, client: int, position: XYZ, yaw: float, timestamp: float,
+        self, client: int, position: XYZ, yaw: float, timestamp: float, *, observe: bool = True,
     ) -> tuple[CameraFrame, list[dict[str, Any]]]:
         pitch = radians(self.pitch_deg)
         forward = np.array((cos(pitch) * cos(yaw), cos(pitch) * sin(yaw), -sin(pitch)))
@@ -85,18 +85,20 @@ class Camera:
         # OpenGL 深度是非线性的，换算得到沿光轴的米制深度。
         raw = np.asarray(buffer, dtype=float).reshape(self.height, self.width)
         depth = FAR * NEAR / (FAR - (FAR - NEAR) * raw)
-        hit = _red_centroid(rgb, depth)
-        packets = [self._ground_coverage(eye, forward, right, up, depth)]
-        if hit is not None:
-            u, v, distance, area = hit
-            dx, dy = (np.array((u + 0.5, v + 0.5)) - self.center) / self.focal
-            camera_ray = forward + dx * right - dy * up
-            x, y, z = map(float, eye + distance * camera_ray)
-            packets.append({
-                "type": "vision_detection", "label": "red_ball",
-                "pose": {"x": x, "y": y, "z": z},
-                "confidence": min(0.99, 0.55 + area / 300), "pixel_area": area,
-            })
+        packets = []
+        if observe:
+            packets.append(self._ground_coverage(eye, forward, right, up, depth))
+            hit = _red_centroid(rgb, depth)
+            if hit is not None:
+                u, v, distance, area = hit
+                dx, dy = (np.array((u + 0.5, v + 0.5)) - self.center) / self.focal
+                camera_ray = forward + dx * right - dy * up
+                x, y, z = map(float, eye + distance * camera_ray)
+                packets.append({
+                    "type": "vision_detection", "label": "red_ball",
+                    "pose": {"x": x, "y": y, "z": z},
+                    "confidence": min(0.99, 0.55 + area / 300), "pixel_area": area,
+                })
         gray = (255 * (1 - np.clip(depth / 12.0, 0, 1))).astype(np.uint8)
         rgb.setflags(write=False)
         gray.setflags(write=False)

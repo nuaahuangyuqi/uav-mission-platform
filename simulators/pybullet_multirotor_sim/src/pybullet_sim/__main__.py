@@ -14,12 +14,12 @@ from gym_pybullet_drones.utils.enums import DroneModel
 from .camera import HEIGHT, WIDTH, Camera
 from .flight import DT, Fleet
 from .scene import Scene, load_scene
-from .service import Simulation, create_app
+from .service import DEFAULT_PREVIEW_HZ, Simulation, create_app
 
 
 def run(
     scene: Scene, ids: list[str], *, host: str, port: int, gui: bool, gui_shadows: bool,
-    drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float,
+    drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float, preview_hz: float,
 ) -> None:
     stopped = Event()
 
@@ -33,7 +33,7 @@ def run(
     fleet = Fleet(scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows)
     try:
         camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui)
-        simulation = Simulation(fleet, camera, camera_hz=camera_hz)
+        simulation = Simulation(fleet, camera, camera_hz=camera_hz, preview_hz=preview_hz)
         app = create_app(simulation, scene.export_map())
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=2))
         thread = Thread(target=server.run, daemon=True, name="pybullet-http")
@@ -68,7 +68,8 @@ def main() -> None:
     parser.add_argument("--camera-pitch-deg", type=float, default=45.0)
     parser.add_argument("--camera-width", type=int, default=WIDTH)
     parser.add_argument("--camera-height", type=int, default=HEIGHT)
-    parser.add_argument("--camera-hz", type=float, help="每架相机的采样频率，GUI 默认 2 Hz，无头默认 3 Hz")
+    parser.add_argument("--camera-hz", type=float, help="每架相机的后台观测频率，GUI 默认 2 Hz，无头默认 3 Hz")
+    parser.add_argument("--preview-hz", type=float, default=DEFAULT_PREVIEW_HZ, help="按需相机预览的刷新频率，默认 %(default)g Hz")
     parser.add_argument("--export-map", type=Path, help="导出 ENU 地图后退出")
     args = parser.parse_args()
     ids = [drone_id.strip() for drone_id in args.drones.split(",")]
@@ -81,6 +82,8 @@ def main() -> None:
     camera_hz = args.camera_hz if args.camera_hz is not None else (2.0 if args.gui else 3.0)
     if not isfinite(camera_hz) or camera_hz <= 0:
         parser.error("--camera-hz 须为有限正数")
+    if not isfinite(args.preview_hz) or args.preview_hz <= 0:
+        parser.error("--preview-hz 须为有限正数")
     try:
         scene = load_scene(args.scene)
         if args.export_map is not None:
@@ -91,6 +94,7 @@ def main() -> None:
             scene, ids, host=args.host, port=args.port, gui=args.gui, gui_shadows=args.gui_shadows,
             drone_model=DroneModel(args.drone_model), pitch=args.camera_pitch_deg,
             camera_width=args.camera_width, camera_height=args.camera_height, camera_hz=camera_hz,
+            preview_hz=args.preview_hz,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

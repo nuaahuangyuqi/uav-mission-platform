@@ -18,6 +18,9 @@
 | M12 | 自定义原生动作、异构匹配、插单与循环 | `DONE` | 2026-11-29 | 7 项定向、53 项后端回归通过，静态扫描七项零命中 |
 | M13 | 前端工程能力对齐与地图渲染修复 | `DONE` | 2026-11-29 | 构建、红线扫描、独立 5× 仿真浏览器冒烟与近景相机回归通过，瓦片容错用受控响应验收 |
 | M14 | 地面站交互、标绘与安全控制 | `DONE` | 2026-11-29 | 构建和红线扫描通过，独立 5× 仿真 Chrome 冒烟零未捕获异常、零控制台错误 |
+| M14_FIX1 | 返航遥测、场地绘制、PyBullet GUI 相机与任务切换 | `DONE` | 2026-11-29 | PyBullet 5 项、M8/M9 6 项、Chrome 专项与原生 GUI 相机冒烟通过 |
+| M14 相机预览提速 | 实时 RGB／深度图按需采样 | `DONE` | 2026-11-29 | 原生 PyBullet GUI 至 Chrome 取帧约 7.9 次/秒，构建及 12 项回归通过 |
+| M14 二维机位标记 | 无人机航向三角箭头 | `DONE` | 2026-11-29 | 构建通过，Chrome 验证两个引擎的四向航向、跟随位姿、缩放和拾取 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -90,6 +93,11 @@
 | `frontend/src/components/{MissionDrawer,Dialogs,FloatingPanel}.tsx`、`styles/console.css` | 场地与对齐弹窗、三个任务编排步骤、紧凑发射确认卡。抽屉占用独立布局空间，拖动面板限制在地图工作区 |
 | `frontend/src/state/{usePresets,useAirspaceDraft,validationLocation}.ts` | 本地任务预设和文件编解码、活动地图草稿、预检问题到区块／表单控件／地图对象的定位 |
 | `frontend/src/App.tsx`、`api/useRun.ts`、`components/ConsolePanels.tsx`、`map/` | 当前配置预检与发射，标绘快捷键和几何量，持久严重告警，执行节点依赖及回环徽标，选择节点后联动机体和航段 |
+| `frontend/src/App.tsx`、`components/{MissionDrawer,Dialogs}.tsx` | 机群按飞行状态切换串行轮询频率。任务选择器显示完整插件目录，切换后重建任务表单、重新查询兼容插件并废止旧预检 |
+| `frontend/src/map/{scene,engines/*}.ts` | 按场地和网格内容缓存覆盖形状。Cesium 绘制缓存独立于普通实体，并按每机遥测间隔插值 |
+| `simulators/pybullet_multirotor_sim/src/pybullet_sim/{service,camera,flight}.py` | GUI 停地及返航时复用相机缓存，预览需求由物理线程按时隙处理。RTL 根据高度和距离选航段，水平转场与偏航可以并行 |
+| `frontend/src/components/CameraPanel.tsx`、`pybullet_sim/{service,__main__}.py` | 面板串行取图并解码后换帧，相机内参独立低频读取。仿真器在后台观测之外按需采集预览帧 |
+| `frontend/src/map/droneHeadingMarker.ts`、`map/engines/{CesiumMapEngine,FlatEnuCanvasEngine}.ts` | 共享二维三角箭头纹理。两个引擎分别以无人机 ENU 位置与偏航角绘制可选中的机位标记 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
@@ -197,7 +205,7 @@ npm run dev
 ### M10 四旋翼仿真入口
 
 - 在 `ump` 环境运行 `python -m pybullet_sim --port 9200 --drones uav_1,uav_2` 即启动无头仿真。加 `--gui` 启动原生窗口，可加 `--gui-shadows` 打开实时阴影。通过 `--drone-model cf2x|cf2p` 选择机型，默认 `cf2x`。
-- RGB-D 参数为 `--camera-width 160 --camera-height 120 --camera-pitch-deg 45`。每机 `--camera-hz` 默认 GUI 为 2 Hz，DIRECT 为 3 Hz。每个控制 tick 最多采集一架，机群相机请求总频率超过 48 Hz 时按轮次分配采集机会。需要旧分辨率时传 `--camera-width 240 --camera-height 180`。
+- RGB-D 参数为 `--camera-width 160 --camera-height 120 --camera-pitch-deg 45`。每机后台观测 `--camera-hz` 默认 GUI 为 2 Hz，DIRECT 为 3 Hz。`--preview-hz` 默认 10 Hz，限制仿真器额外的按需预览采集。每个控制 tick 最多采集一架，机群后台相机请求总频率超过 48 Hz 时按轮次分配采集机会。需要旧分辨率时传 `--camera-width 240 --camera-height 180`。
 - `Fleet(scene, ids, *, model=DroneModel.CF2X, gui=False, gui_shadows=False)` 由物理主线程持有，`step() -> None` 推进一次 48 Hz 控制，Aviary 内推进 5 次 240 Hz 物理。HTTP 配置通过现有 `POST /drones/configure` 与 `POST /drones/{drone_id}/configure` 入队。Wire 的 `sim_time` 为控制 tick 除以 48，`time_scale` 保持 1.0。地图、相机和载荷入口沿用 M8/M9。
 - 任务运行中仍通过 `POST /api/missions/{run_id}/stop` 发悬停或返航急停。任务收尾并进入 `ABORTED` 后，控制台「返航」依据 `GET /api/drones` 重新筛选参与机群中悬停且无活动指令的无人机，分别以 `POST /api/drones/{drone_id}/recover` 下发 `{"action":"RTL"}`。任务记录保留中止状态。
 
@@ -232,6 +240,14 @@ npm run dev
 - 任务预设使用 `localStorage['ump-mission-presets']`。每条记录和导出的文件均为 `{name, setup}`，`setup` 包含任务、规划、监控参数、外部项及参与机号。初始化仍读取旧的 `ump-mission-setup`，导入也接受旧结构的任务请求 JSON。
 - 执行图节点读取 `depends_on`、`loop_target_node_id` 与 `repeat_in_loop`，任务 WS 提供的航点用于地图高亮。急停继续走原任务接口，`CRITICAL` 事件和运行失败原因显示在地图顶部。
 
+### M14_FIX1 返航和任务选择
+
+- 任务 WebSocket 继续间隔约 250 ms 推送世界快照。任务结束后，`GET /api/drones` 在机群运动或在空时每 240 ms 刷新，稳定待命后恢复 2000 ms。自动轮询和手动刷新共享进行中的请求。
+- 编排第一步用 `GET /api/plugins` 刷新目录。切换任务后使用 `GET /api/plugins?task_id=...&mode=...` 更新兼容规划器与监控器，配置表单由对应插件 Schema 重新挂载。
+- PyBullet 启动方式沿用 M10。GUI 和 DIRECT 模式下，`GET /drones/{drone_id}/camera/rgb|depth` 返回当前缓存帧并请求后续刷新，`/camera/info` 只读当前帧信息。物理主线程继续拥有 Bullet 资源。
+- 相机浮窗显示且启用实时刷新时，`CameraPanel` 每秒最多发出约 8 次串行取图请求，元数据约每秒读一次。暂停后保留画面，切换无人机或通道时可单独获取新画面。
+- Canvas ENU 平面和 Cesium 顶栏切换后的 2D 模式均使用 24 px 机位箭头，读取已有 `Drone.pose`。箭头中心随水平位置移动，尖端随偏航角旋转，点击沿用原机位选中入口。
+
 ## 4. 解耦与红线合规自检
 
 - [x] 红线 1：双向静态搜索零命中。测试从临时工作目录启动独立仿真进程，平台适配器只通过 HTTP 和 WebSocket 访问。
@@ -254,6 +270,9 @@ npm run dev
 - [x] M12 用 Python AST 和 `rg` 扫描上述七项，均零命中。路径转换位于适配器，规划器读取隔离快照，原生完成标记经 `KBDelta` 写入。前端沿用现有表单 Schema 和事件接口，依赖清单无差异。
 - [x] M13 的红线 1、2、4、5 与 Pydantic v2 沿用 M12 基线。本轮业务位姿、拾取结果、事件坐标均为 ENU（红线 3）。适配器和扩展配置来自插件清单及 JSON Schema，载荷和原生动作候选来自在线机群状态（红线 6）。对 `frontend/src` 的具体插件 ID、插件配置键和自定义动作／载荷名静态扫描零命中。
 - [x] M14 仅更新前端和交接文档，红线 1、2、4、5 和 Pydantic v2 沿用兼容基线。标绘长度与闭合面积按 ENU 平面计算（红线 3）。任务、规划、监控与适配器设置继续消费实时插件清单和 JSON Schema，前端插件 ID、插件专用配置键和自定义动作／载荷名扫描零命中（红线 6）。
+- [x] M14_FIX1 的仿真器只依赖自身包和原有第三方库（红线 1），内核、API 与知识库更新沿用既有契约（红线 2、5）。位置和覆盖继续使用米制 ENU（红线 3），相机调度按控制 tick、浏览器按自身单调计时估算到达间隔（红线 4）。任务和兼容插件由 API 提供，`frontend/src` 的插件 ID、插件专用配置键和自定义动作／载荷名扫描零命中（红线 6）。Pydantic v2 契约沿用既有模型。
+- [x] 相机提速沿用独立仿真和 HTTP 接口（红线 1、2），采样时隙按控制 tick，投影仍为米制 ENU，目标与覆盖继续走原有观测管线（红线 3–5）。`rg` 扫描 `frontend/src` 的具体插件 ID 和自定义动作／载荷名零命中（红线 6）。请求与响应模型沿用原有 Pydantic v2 契约。
+- [x] 二维机位标记仅读取既有 ENU 位姿（红线 3），前端具体插件 ID、自定义动作和载荷名扫描零命中（红线 6）。仿真隔离、内核调用、时钟、知识库及 Pydantic v2 契约沿用原实现。
 
 ## 5. 实跑测试与客观验收记录
 
@@ -333,6 +352,15 @@ npm run dev
 - 首轮冒烟因文本断言未覆盖换行中止，改正断言后跑通。复查屏幕截图发现 Cesium 草稿折线可能晚于顶点显示，切换到直接更新折线图元后完成最终验证。预设文件导入、导出和逐项场地问题定位未单独跑浏览器场景。
 - M14 虚拟目标选点补充在 `frontend/` 运行 `npm run build` 通过，Vite 耗时 2.85 秒，保留既有主包告警。仓库根目录运行 `node /private/tmp/ump-monitor-pick-smoke.mjs`，独立 5× 仿真和无头 Chrome 用时 6.8 秒。实测 Esc 取消、连续为两项分别选点、保留 2.75 m 手填高度及空高度默认 0 m，抽屉保持打开，两项坐标随实际预检请求提交并通过。零未捕获异常、零控制台错误，前端红线扫描零命中。
 
+- M14_FIX1 执行 `PYTHONDONTWRITEBYTECODE=1 /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest simulators/pybullet_multirotor_sim/tests -q`，最终 `5 passed, 10 warnings in 3.89s`。新增用例在 DIRECT 下启用 GUI 的调度策略，验证地面及返航相机缓存、按需预览，以及机头接近反向时同高度 RTL 在半秒内已开始平移。警告为既有 Gymnasium 的浮点精度提示。
+- M14_FIX1 执行 `PYTHONDONTWRITEBYTECODE=1 /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m8_pybullet.py backend/tests/test_m9_fov_search_and_camera_ui.py -q`，`6 passed in 131.35s`。覆盖 RGB-D、遮挡、视觉目标发现、FOV 搜索和回程。原生 macOS GUI 另用 `python -m pybullet_sim --gui --port 20121 --drones gui_check` 验证首次成像、地面静止 0.7 秒后时间戳不变，以及读取 RGB 后缓存刷新。渲染日志为 OpenGL 4.1 Metal，未量化 GUI 帧率。
+- M14_FIX1 在 `frontend/` 执行 `npm run build` 通过，Vite 耗时 2.01 秒，主 JS 为 598.31 kB，保留既有主包告警。 `git diff --check` 对本阶段文件通过。
+- M14_FIX1 执行 `node /private/tmp/ump-m14-fix1-smoke.mjs`，独立 5× 运动学仿真、挂载临时插件目录的 FastAPI、Vite 及无头 Chrome 用时 9.0 秒，零未捕获异常、零控制台错误。两个任务来回切换并分别预检通过，核对了 Schema 字段、标绘、兼容规划器、刷新目录及室外专用任务在室内的提示。实际中止后点击返航，监测到 10 次 RTL 位姿更新，最大刷新间隔 243 ms，请求无重叠。验证 4000 个覆盖格输入内容相等时复用，相同长度但内容变化时重新计算。浏览器脚本修正了断言对插件卡片标题和描述的匹配后通过。
+
+- 相机提速在 `frontend/` 执行 `npm run build` 通过，Vite 用时 2.17 秒并报告既有主包大小提示。仿真器 `pytest simulators/pybullet_multirotor_sim/tests -q` 通过 6 项（4.74 秒），新增验证预览提速时双机后台观测次数及每 tick 采集上限。`pytest backend/tests/test_m8_pybullet.py backend/tests/test_m9_fov_search_and_camera_ui.py -q` 通过 6 项（134.82 秒）。两次均使用 `ump` 环境。
+- 仓库根目录执行 `node /private/tmp/ump-camera-preview-smoke.mjs`，原生 macOS PyBullet GUI、FastAPI、Vite 与无头 Chrome 联调。单机起飞约 3 秒内采样到 27 个相机时间戳，浏览器取图约 7.94 次/秒，完成 24 次画面替换，图像内容有 15 种，元数据请求 3 次。模拟单次元数据慢 450 ms 时取图继续，切换深度图与暂停检查通过，地面未打开窗口时相机缓存稳定。零未捕获异常、零控制台错误。前两次测量使用 JPEG 内容变化次数作为采样频率断言，修正为分别记录出帧时间戳、显示更新和 JPEG 内容。未测多路同时打开时的 GUI 帧率。
+- 二维机位标记在 `frontend/` 执行 `npm run build` 通过，Vite 用时 1.76 秒并报告既有主包大小提示。仓库根目录执行 `node /private/tmp/ump-2d-arrow-smoke.mjs`，用模拟 ENU 位姿和无头 Chrome 的实际画面核对两个引擎的东、北、西、南指向、移动、连续缩小及点击拾取，切回 Cesium 3D 后模型可见。零未捕获异常、零控制台错误。首轮像素断言高估窄尖端的填充面积，按可见箭头修正阈值后通过。
+
 ## 6. 实现决策说明与下一阶段衔接提示
 
 - 节点状态改变、复合技能微步完成、运行期任务项更新和补丁提交会推进图版本。算法线程使用各自的快照，主循环继续推进。补丁过期最多重算两次。默认 5 秒预算可通过 `algorithm_timeout` 调整，使用事件循环的真实耗时。Python 工作线程超时后的迟到结果会丢弃。
@@ -365,7 +393,7 @@ npm run dev
 - 平台只为停稳、无活动指令的悬停无人机设置待命许可。连续悬停遥测保留许可，下发新任务指令、返航或掉线后清除。内置规划器继续执行处于悬停待命的无人机时从第一个任务航段开始。
 - 平台任务和航段沿用围栏、显式静态及动态禁飞区校验，物理障碍由无人机侧处理。PyBullet 保留碰撞仿真。旧平台输出的地图可能已把障碍轮廓写进 `no_fly_zones`，可从原始场景重新导入，或仅移除能追溯到旧自动合并的轮廓。
 - 执行端有独立边界时，预检在任务坐标中分别验证任务配置和执行端声明的几何边界。任务地图无需改写。PyBullet 的障碍物仍供显示及仿真碰撞使用，旧运动学仿真器的地图接口返回 404 时沿用任务围栏。
-- Cesium 3D 按现有 glTF 模型的实际 X／Z 外廓归一到 0.30×0.30 m，取消模型最小像素尺寸。Cesium 2D 使用按米计量的 Billboard。Canvas 2D 用每米像素数换算尺寸，远景仍可通过标签和点击范围选中无人机。
+- Cesium 3D 按现有 glTF 模型的实际 X／Z 外廓归一到 0.30×0.30 m，取消模型最小像素尺寸。二维机位箭头使用固定屏幕像素尺寸，样式和尺寸在 `droneHeadingMarker.ts` 调整。纹理默认指北，ENU 偏航正东为零、逆时针为正。Canvas 以 `π/2 - yaw` 顺时针旋转，Cesium Billboard 以 `yaw - π/2` 逆时针旋转并复用原有插值位姿。
 - M9 的航带间距使用梯形近边宽度乘以 `1 - overlap_ratio`，起点只在合法空间内回退。A* 先用 0.5 米网格，必要时细化为 0.25 米，简化后逐段验证。布局固定的扫描微步保留断点。巡检后或换机时，规划器生成独立接入航段，再从旧下标续扫。PyBullet 提供真实返航点，规划器先绕到其上方再下发 RTL。
 - 相机取样步长和网格大小可在 `pybullet_sim/camera.py` 调整。规划器表单的相机参数应与实际相机内参一致。理论视野可向地平线截断，实际覆盖只由深度采样累计。区域的视觉覆盖率与原有任务微步进度分别记录。
 
@@ -391,3 +419,7 @@ npm run dev
 - 草稿 ID 在首次修改时生成，同一草稿的重试沿用这个 ID。Cesium 标绘预览仅更新已存在的折线图元，放弃草稿恢复当前活动地图。标绘长度和面积可在 `utils/geo.ts` 的 `drawingMetrics()` 调整。
 - 执行时间轴保留 WS 最近一次给出的节点航点，以支持选中已完成节点。没有航点时仍能选中关联机体或显示节点参数提供的目标点。严重告警在当前页面保留至手动关闭，急停事件和急停失败原因通过运行 ID 合并，避免同一次急停重复出现。
 - 监控配置的「在地图上选点」从 RJSF 解析后的 ENU 对象字段动态生成，包含数组中的嵌套坐标。回填沿用表单字段自己的更新回调，仅替换本项的东、北坐标，保留手填高度与航向。配置或场地发生变化会结束待选点状态，避免写入已换位或删除的目标。
+
+- M14_FIX1 的 Cesium 位姿插值按每机实际到达间隔做指数平滑，限制在 180–420 ms。很长的待命或断流间隔不参与平滑估算。累计覆盖通过网格尺寸和逐点内容判等复用形状，Cesium 对无变化的覆盖批次直接跳过。
+- PyBullet GUI 的周期相机在 RTL 或地面姿态稳定时暂停，默认仍保留每架相机首帧。稳定判定对比上次后台观测的位置 3 cm 与偏航 0.04 rad。RTL 在已到返航高度时直接平移，偏航参考误差上限为 1 rad，下降前仍对准起始航向。
+- `Simulation(fleet, camera, *, camera_hz, preview_hz=10.0)` 给后台观测与额外预览各自分配采样时隙。后台观测优先，同一架机若同时收到预览请求就复用该帧。额外预览只拍图，省去目标识别与覆盖反投影。仿真预览上限高于浏览器的 8 Hz 取图目标，给控制 tick 和网络调度留余量。浏览器目标调整 `CameraPanel.tsx` 的 `FRAME_INTERVAL_MS`，仿真端调整 `--preview-hz`。

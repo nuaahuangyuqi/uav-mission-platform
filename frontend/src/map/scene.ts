@@ -13,20 +13,35 @@ export type Shape = {
   outline?: boolean; opacity?: number; width?: number;
 };
 
-function coverageShapes(scene: MapSceneSnapshot): Shape[] {
-  const coverage = scene.coverage;
-  if (!coverage) return [];
-  const shapes: Shape[] = [];
-  const size = coverage.coverage_cell_size_m ?? 0;
-  if (size > 0) {
+const emptyCoverage: Shape[] = [];
+
+export function createCoverageCache() {
+  let previous: { frame: Frame; size: number; cells: XY[]; shapes: Shape[] } | undefined;
+  return (scene: MapSceneSnapshot): Shape[] => {
+    const cells = scene.coverage?.covered_cells;
+    const size = scene.coverage?.coverage_cell_size_m ?? 0;
+    if (!scene.layers.coverage || !cells?.length || size <= 0) {
+      previous = undefined;
+      return emptyCoverage;
+    }
+    // WS 快照会重新反序列化数组。长度相等时逐点核对，避免同长度的新覆盖被误判为旧数据。
+    if (previous?.frame === scene.frame && previous.size === size && (previous.cells === cells ||
+      previous.cells.length === cells.length && cells.every(([x, y], i) => {
+        const old = previous!.cells[i];
+        return old[0] === x && old[1] === y;
+      }))) {
+      previous.cells = cells;
+      return previous.shapes;
+    }
     const rows = new Map<number, number[]>();
-    for (const [x, y] of coverage.covered_cells ?? []) {
+    for (const [x, y] of cells) {
       const column = Math.floor(x / size), row = Math.floor(y / size);
       const columns = rows.get(row);
       if (columns) columns.push(column);
       else rows.set(row, [column]);
     }
-    // 相邻格子合并成一条矩形，减少 Cesium 实体和 Canvas 绘制次数。
+    const shapes: Shape[] = [];
+    // 相邻格子合并成矩形，只有覆盖数据或场地变化时才重新排序。
     for (const [row, columns] of rows) {
       columns.sort((a, b) => a - b);
       for (let index = 0; index < columns.length; index++) {
@@ -34,12 +49,18 @@ function coverageShapes(scene: MapSceneSnapshot): Shape[] {
         while (index + 1 < columns.length && columns[index + 1] <= columns[index] + 1) index++;
         const x1 = first * size, x2 = (columns[index] + 1) * size;
         const y1 = row * size, y2 = (row + 1) * size;
-        const corners: XY[] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
         shapes.push({ key: 'covered-' + row + ':' + first, color: '#43e6a7', polygon: true, fillOnly: true,
-          points: flatPoints(corners, ground.coverage) });
+          points: flatPoints([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], ground.coverage) });
       }
     }
-  }
+    previous = { frame: scene.frame, size, cells, shapes };
+    return shapes;
+  };
+}
+
+function addCameraFootprints(scene: MapSceneSnapshot, shapes: Shape[]) {
+  const coverage = scene.coverage;
+  if (!coverage) return;
   for (const drone of scene.drones) {
     const polygon = coverage.camera_footprints?.[drone.drone_id];
     if (polygon?.length === 4 && drone.status !== 'OFFLINE' && drone.pose.z > 0) {
@@ -47,17 +68,19 @@ function coverageShapes(scene: MapSceneSnapshot): Shape[] {
         points: flatPoints(polygon, ground.fence) });
     }
   }
-  return shapes;
 }
 
-export function sceneShapes(scene: MapSceneSnapshot): Shape[] {
+export function sceneShapes(scene: MapSceneSnapshot, covered: Shape[] = emptyCoverage): Shape[] {
   const { frame, layers } = scene;
   const shapes: Shape[] = [];
   if (layers.fence && frame.geofence_polygon.length >= 3) {
     shapes.push({ key: 'site-floor', points: flatPoints(frame.geofence_polygon, ground.floor), polygon: true,
       fillOnly: true, color: scene.theme === 'light' ? '#7b929b' : '#506574', opacity: .22 });
   }
-  if (layers.coverage) shapes.push(...coverageShapes(scene));
+  if (layers.coverage) {
+    shapes.push(...covered);
+    addCameraFootprints(scene, shapes);
+  }
   if (layers.fence && frame.geofence_polygon.length > 1) {
     const points = flatPoints(frame.geofence_polygon, ground.fence);
     shapes.push({ key: 'fence', points: [...points, points[0]], color: '#f4c477', dash: true });

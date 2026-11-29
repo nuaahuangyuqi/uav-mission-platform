@@ -315,6 +315,8 @@ progress { height: 6px; accent-color: var(--brand); flex: 1; min-width: 30px; }
 .mission-steps button { min-width: 0; min-height: 34px; white-space: normal; padding: 4px; font-size: 11px; }
 .mission-scroll { flex: 1; min-height: 0; padding-inline: 12px; overflow: auto; overscroll-behavior: contain; }
 .mission-scroll .setup-section { scroll-margin-top: 5px; }
+.task-plugin-picker { border: 1px solid var(--panel-border); border-radius: 6px; padding: 8px 10px; background: var(--field-bg); }
+.task-plugin-picker .section-head button { font-size: 11px; min-height: 24px; }
 .mission-scroll .fleet-row { grid-template-columns: auto 1fr auto; padding: 4px 2px; }
 .mission-scroll .fleet-row > .capabilities { grid-column: 2 / -1; margin-top: 0; }
 .mission-scroll .external-items { margin-top: 10px; padding: 7px; background: var(--field-bg); border-radius: 5px; }

@@ -6,7 +6,8 @@ import FloatingPanel from './FloatingPanel';
 import type { PanelState } from './FloatingPanel';
 import Icon from './Icon';
 
-const FRAME_INTERVAL_MS = 1000 / 3;
+const FRAME_INTERVAL_MS = 1000 / 8;
+const INFO_INTERVAL_MS = 1000;
 
 export default function CameraPanel({ drones, selection, setSelection, panel, safeTop, onChange, onRaise }: {
   drones: Drone[]; panel: PanelState; safeTop: number;
@@ -15,7 +16,8 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
 }) {
   const [kind, setKind] = useState<'rgb' | 'depth'>('rgb');
   const [live, setLive] = useState(true);
-  const [frame, setFrame] = useState<{ source: string; url?: string; message?: string; info?: DroneCameraInfo }>();
+  const [frame, setFrame] = useState<{ source: string; url?: string; message?: string }>();
+  const [cameraInfo, setCameraInfo] = useState<{ droneId: string; value: DroneCameraInfo }>();
   const pending = useRef<Promise<void>>();
   const capturedSource = useRef<string>();
   const available = drones.filter(online);
@@ -28,22 +30,44 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
+    let lastInfoRequest = -Infinity;
+    let loadingInfo = false;
     async function pull(id: string) {
       const started = performance.now();
+      let retryInterval = INFO_INTERVAL_MS;
+      let nextUrl: string | undefined;
       try {
         const image = await api.cameraFrame(id, kind, signal);
-        // 相机信息是可选接口，读不到内参时仍显示这架机原有的画面。
-        const info = image ? await api.cameraInfo(id, signal).catch(() => undefined) : undefined;
         if (signal.aborted) return;
+        if (image) {
+          if (!loadingInfo && started - lastInfoRequest >= INFO_INTERVAL_MS) {
+            lastInfoRequest = started;
+            loadingInfo = true;
+            // 内参独立低频更新，图像不等待第二次 HTTP 往返。
+            void api.cameraInfo(id, signal).then(value => {
+              if (!signal.aborted) setCameraInfo({ droneId: id, value });
+            }).catch(() => {}).finally(() => { loadingInfo = false; });
+          }
+          nextUrl = URL.createObjectURL(image);
+          const decoded = new Image();
+          decoded.src = nextUrl;
+          await decoded.decode();
+          if (signal.aborted) return;
+          setFrame({ source, url: nextUrl });
+          nextUrl = undefined;
+          retryInterval = FRAME_INTERVAL_MS;
+        } else {
+          setFrame({ source, message: '当前无人机未提供机载相机画面' });
+        }
         capturedSource.current = source;
-        setFrame(image
-          ? { source, url: URL.createObjectURL(image), info }
-          : { source, message: '当前无人机未提供机载相机画面' });
       } catch {
-        if (!signal.aborted) setFrame({ source, message: '暂时无法读取机载相机画面' });
+        if (!signal.aborted) setFrame(previous => previous?.source === source && previous.url ? previous
+          : { source, message: '暂时无法读取机载相机画面' });
+      } finally {
+        if (nextUrl) URL.revokeObjectURL(nextUrl);
       }
       if (live && !signal.aborted) {
-        timer = window.setTimeout(start, Math.max(0, FRAME_INTERVAL_MS - (performance.now() - started)));
+        timer = window.setTimeout(start, Math.max(0, retryInterval - (performance.now() - started)));
       }
     }
     function start() {
@@ -63,7 +87,7 @@ export default function CameraPanel({ drones, selection, setSelection, panel, sa
   }, [frame?.url]);
 
   const current = frame?.source === source ? frame : undefined;
-  const info = current?.info;
+  const info = current?.url && cameraInfo?.droneId === droneId ? cameraInfo?.value : undefined;
   return <FloatingPanel title="机载相机预览" icon={<Icon name="camera" />} dock="camera"
     panel={panel} safeTop={safeTop} onChange={onChange} onRaise={onRaise}>
     <div className="camera-panel-controls">

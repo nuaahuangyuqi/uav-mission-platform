@@ -46,7 +46,7 @@ export function PluginPicker({ options, selected, onSelect, empty }: {
   options: Plugin[]; selected: string; onSelect: (id: string) => void; empty: string;
 }) {
   return options.length ? <div className="plugin-cards">{options.map(plugin =>
-    <button className={'plugin-card ' + (selected === plugin.id ? 'selected' : '')} key={plugin.id}
+    <button type="button" className={'plugin-card ' + (selected === plugin.id ? 'selected' : '')} key={plugin.id}
       aria-pressed={selected === plugin.id} onClick={() => onSelect(plugin.id)}>
       <strong>{plugin.name || plugin.id}</strong><small>{plugin.description}</small>
       {!!plugin.supported_modes.length && <span>{plugin.supported_modes.map(mode => mode === 'indoor' ? '室内' : '室外').join(' / ')}</span>}
