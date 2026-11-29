@@ -12,10 +12,12 @@ from websockets.asyncio.client import connect
 
 from test_m8_pybullet import bullet
 from ump.algorithms.fov_search import fov_geometry
+from ump.core.clock import SimClock
 from ump.core.models import DiscoveredTarget, DroneState, FrameConfig, MissionIR, PointENU, SpatialTaskItem, SystemEvent, WorldKB
 from ump.core.plan_updates import patch_candidate
 from ump.core.registry import PluginRegistry
 from ump.core.validator import Validator
+from ump.core.world_store import WorldStore
 from ump.interfaces import L0_REQUIRED_SKILLS, PlannerPlugin
 from ump.main import app
 
@@ -144,6 +146,49 @@ def test_fov_planner_inspection_and_handoff() -> None:
 
 
 @pytest.mark.asyncio
+async def test_coverage_accumulates_visible_cells_and_uses_searchable_area() -> None:
+    monitor = _registry().get("virtual_target_and_battery").plugin
+    options = monitor.get_config_model()()
+    board = {
+        "task_area_polygons": {"scan": [[0, 0], [5, 0], [5, 1], [0, 1]]},
+        "task_area_revision": "first",
+        "map_obstacles": [
+            {"polygon": [[2, 0], [3, 0], [3, 1], [2, 1]], "height": 3},
+            {"polygon": [[1, 0], [1.25, 0], [1.25, 1], [1, 1]], "height": 0.2},
+        ],
+    }
+    world = WorldStore(SimClock(), WorldKB(
+        timestamp=0, elapsed_sec=0, drones={"one": _drone("one", 0, 0.5, 3)}, blackboard=board,
+    ))
+
+    async def report(xs: list[float], footprint: list[list[float]]) -> WorldKB:
+        snapshot = await world.snapshot()
+        delta, events = await monitor.on_payload_packet("one", {
+            "type": "camera_coverage", "cell_size_m": 1, "footprint": footprint,
+            "ground_points": [[x, 0.5] for x in xs],
+        }, snapshot, options)
+        assert delta is not None and not events
+        await world.apply_delta(delta)
+        return await world.snapshot()
+
+    clipped = [[0, 0], [2, 0], [2, 0.5], [1.5, 1], [0, 1]]
+    first = await report([0.5, 2.5, 3.5], clipped)
+    assert first.blackboard["camera_footprints"]["one"] == clipped
+    assert first.blackboard["covered_cells"] == [[0.5, 0.5]]
+    assert first.blackboard["visual_coverage_ratio"]["scan"] == pytest.approx(1 / 3.75)
+
+    second = await report([1.5, 3.5], [])
+    assert second.blackboard["camera_footprints"]["one"] == []
+    assert second.blackboard["covered_cells"] == [[0.5, 0.5], [1.5, 0.5]]
+    assert second.blackboard["visual_coverage_ratio"]["scan"] == pytest.approx(1.75 / 3.75)
+
+    await world.update_telemetry(_drone("one", 5, 0.5, 3))
+    third = await report([3.5, 4.5], [])
+    assert third.blackboard["covered_cells"] == [[0.5, 0.5], [1.5, 0.5], [3.5, 0.5], [4.5, 0.5]]
+    assert third.blackboard["visual_coverage_ratio"]["scan"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(find_spec("pybullet_sim") is None, reason="需要单独安装 PyBullet 仿真器")
 async def test_pybullet_map_camera_coverage_and_fov_mission(
     bullet: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -173,7 +218,9 @@ async def test_pybullet_map_camera_coverage_and_fov_mission(
                     break
     (packet,) = coverage
     assert packet["cell_size_m"] == 0.5
-    assert Polygon(packet["footprint"]).covers(Point(5, 5.75))
+    footprint = Polygon(packet["footprint"])
+    assert footprint.is_valid and footprint.covers(Point(5, 3.5))
+    assert not footprint.covers(Point(5, 5.75))
     assert any(4.5 < x < 5.5 and y < 4 for x, y in packet["ground_points"])
     assert not any(4.5 < x < 5.5 and 4.5 < y < 7 for x, y in packet["ground_points"])
 
@@ -221,7 +268,9 @@ async def test_pybullet_map_camera_coverage_and_fov_mission(
         assert graph and any(node.skill_name == "FOV_SEARCH_AREA" and node.status == "SUCCEEDED" for node in graph.nodes.values())
         world = await run.scheduler.world_store.snapshot()
         assert any(target.label == "red_ball" for target in world.targets.values())
-        assert len(world.blackboard["camera_footprints"]["uav_1"]) == 4
+        assert world.blackboard["map_obstacles"] == imported["obstacles"]
+        footprint = world.blackboard["camera_footprints"]["uav_1"]
+        assert not footprint or Polygon(footprint).is_valid
         assert world.blackboard["covered_cells"] and world.blackboard["coverage_cell_size_m"] == 0.5
         assert 0 < world.blackboard["visual_coverage_ratio"]["search_area"] <= 1
         scan = world.partial_progress["search_area"]

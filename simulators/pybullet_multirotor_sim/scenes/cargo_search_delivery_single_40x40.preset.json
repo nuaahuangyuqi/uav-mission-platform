@@ -1,0 +1,26 @@
+{
+  "name": "M15 单机自动搜投（40×40 米）",
+  "setup": {
+    "drone_ids": ["uav_1"],
+    "task_plugin_id": "cargo_search_delivery",
+    "task_config": {
+      "search_polygon": [[-20, -20], [20, -20], [20, 20], [-20, 20]],
+      "search_altitude": 3.5,
+      "drop_altitude": 2.5,
+      "target_label": "drop_zone",
+      "min_target_confidence": 0.55,
+      "required_payloads": ["rgbd_camera", "cargo_dropper"]
+    },
+    "planner_plugin_id": "cargo_search_delivery_planner",
+    "planner_config": {
+      "takeoff_altitude": 3.5,
+      "speed": 4.0,
+      "drop_hover_sec": 0.8
+    },
+    "monitors": [
+      {"plugin_id": "cargo_delivery_monitor", "config": {"replan_on_detection": true}},
+      {"plugin_id": "virtual_target_and_battery", "config": {"enable_rgbd": false, "low_battery_pct": 0}}
+    ],
+    "items": []
+  }
+}

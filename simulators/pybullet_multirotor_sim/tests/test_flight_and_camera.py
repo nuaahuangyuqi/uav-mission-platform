@@ -7,12 +7,58 @@ import pytest
 from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel
 from numpy.typing import NDArray
+from shapely.geometry import Point, Polygon
 
 from pybullet_sim import camera
 from pybullet_sim.flight import CONTROL_HZ, Fleet
+from pybullet_sim.gui import GuiControls
 from pybullet_sim.scene import load_scene
 from pybullet_sim.service import Simulation
 from pybullet_sim.wire import DroneConfiguration, FleetDroneConfiguration
+
+
+def test_gui_follow_switches_drones_and_retains_mouse_orbit(monkeypatch: pytest.MonkeyPatch) -> None:
+    fleet = Fleet(load_scene(None), ["uav_1", "uav_2"])
+    keys = {}
+    view = {"yaw": 35.0, "pitch": -28.0, "distance": 5.0, "target": (0.0, 0.0, 0.0)}
+
+    def set_view(distance: float, yaw: float, pitch: float, target: tuple[float, ...], **_: int) -> None:
+        view.update(distance=distance, yaw=yaw, pitch=pitch, target=target)
+
+    monkeypatch.setattr(p, "getKeyboardEvents", lambda **_: keys)
+    monkeypatch.setattr(p, "resetDebugVisualizerCamera", set_view)
+    monkeypatch.setattr(p, "getDebugVisualizerCamera", lambda **_: (
+        *([None] * 8), view["yaw"], view["pitch"], view["distance"], view["target"],
+    ))
+    controls = GuiControls()
+    try:
+        controls.step(fleet)
+        assert controls.drone_id == "uav_1"
+        keys[ord("2")] = p.KEY_WAS_TRIGGERED
+        controls.step(fleet)
+        assert controls.drone_id == "uav_2"
+        assert view["target"] == tuple(fleet.drones["uav_2"].observation[:3])
+
+        keys.clear()
+        keys[p.B3G_CONTROL] = p.KEY_IS_DOWN
+        old_focus = view["target"]
+        fleet.drones["uav_2"].observation[:3] = (4, 5, 6)
+        view.update(yaw=-60.0, pitch=-12.0, distance=8.0)
+        controls.step(fleet)
+        assert view["target"] == old_focus
+
+        keys.clear()
+        controls.step(fleet)
+        assert view == {"yaw": -60.0, "pitch": -12.0, "distance": 8.0, "target": (4.0, 5.0, 6.0)}
+        keys[ord("9")] = p.KEY_WAS_TRIGGERED
+        controls.step(fleet)
+        assert controls.drone_id == "uav_2"
+        keys.clear()
+        keys[ord("0")] = p.KEY_WAS_TRIGGERED
+        controls.step(fleet)
+        assert controls.overview and view["target"] == (0, 0, 0)
+    finally:
+        fleet.close()
 
 
 @pytest.mark.parametrize("model", [DroneModel.CF2X, DroneModel.CF2P])
@@ -75,6 +121,35 @@ def test_four_motor_flight_and_fleet_reconfiguration(model: DroneModel) -> None:
         assert fleet.env is not env
         assert fleet.query("uav_1", "return")["status"] == "SUCCEEDED"
         assert drone.position == (0, -2, 0)
+    finally:
+        fleet.close()
+
+
+def test_camera_clips_wall_shadow_and_samples_open_ground_continuously() -> None:
+    scene = load_scene(None)
+    fleet = Fleet(scene, ["uav_1"])
+    rgbd = camera.Camera(45, obstacles=scene.obstacles)
+
+    def coverage(position: tuple[float, float, float], yaw: float) -> dict[str, Any]:
+        assert fleet.client is not None
+        _, packets = rgbd.capture(fleet.client, position, yaw, 0)
+        return next(packet for packet in packets if packet["type"] == "camera_coverage")
+
+    try:
+        occluded = coverage((5, 1.8, 3), pi / 2)
+        assert any(4.5 < x < 5.5 and y < 4 for x, y in occluded["ground_points"])
+        assert not any(3 <= x <= 7 and y >= 4 for x, y in occluded["ground_points"])
+        footprint = Polygon(occluded["footprint"])
+        assert footprint.is_valid and footprint.covers(Point(5, 3.5))
+        assert footprint.disjoint(Polygon(scene.obstacles[0].polygon))
+        assert not footprint.covers(Point(5, 5.75))
+
+        blocked = coverage((5, 3.3, 2), pi / 2)
+        assert blocked["footprint"] == [] and blocked["ground_points"] == []
+
+        open_ground = coverage((0, -2, 3.2), 0)
+        cells = {tuple(point) for point in open_ground["ground_points"]}
+        assert {(3.25 + 0.5 * i, y) for i in range(8) for y in (-2.75, -2.25, -1.75)} <= cells
     finally:
         fleet.close()
 
@@ -216,10 +291,14 @@ def test_native_drop_payload_holds_and_cancels_on_physics_ticks() -> None:
         assert result["result"]["dropped"] is True and result["result"]["payload_name"] == "cargo_dropper"
         assert result["result"]["drop_pose"] == pytest.approx(params["point"], abs=0.12)
         assert execute("drop", {}) == result
+        assert execute("empty")["status"] == "FAILED"
 
+        fleet.configure_drone(drone_id, DroneConfiguration(payloads=["cargo_dropper"]))
         assert execute("cancel", {**params, "duration": 3})["status"] == "RUNNING"
-        for _ in range(CONTROL_HZ):
+        for _ in range(8 * CONTROL_HZ):
             fleet.step()
+            if fleet.query(drone_id, "cancel")["progress"] > 0.5:
+                break
         assert fleet.query(drone_id, "cancel")["progress"] > 0.5
         assert fleet.cancel(drone_id, "cancel") == {"cancelled": True, "drone_status": "HOVERING"}
         assert drone.motion is None and drone.hold == drone.position

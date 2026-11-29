@@ -1,4 +1,5 @@
 from collections import OrderedDict, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import atan2, cos, dist, sin, sqrt
 from typing import Any, Literal
@@ -14,6 +15,7 @@ from shapely import intersects_xy
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
+from .cargo import BOX_HALF_EXTENTS, GROUND_BOX_HEIGHT, MAX_FALL_SECONDS, Cargo
 from .scene import XYZ, Scene, build_scene
 from .wire import (
     CACHE_LIMIT, CARGO_DROPPER, DROP_PAYLOAD, SKILLS, Command, DroneConfiguration, DropPayload,
@@ -36,6 +38,20 @@ REFERENCE_ACCELERATION = 3.0
 
 def angle(yaw: float) -> float:
     return atan2(sin(yaw), cos(yaw))
+
+
+def parse_drone_payloads(ids: Sequence[str], value: object) -> dict[str, list[str]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("无人机载荷配置须为 ID 到载荷列表的映射")
+    parsed = {}
+    for drone_id, payloads in value.items():
+        if drone_id not in ids:
+            raise ValueError(f"载荷配置包含未知无人机 ID：{drone_id}")
+        if (not isinstance(payloads, Sequence) or isinstance(payloads, (str, bytes, bytearray))
+                or any(not isinstance(payload, str) for payload in payloads)):
+            raise ValueError(f"无人机 {drone_id} 的载荷须为字符串列表")
+        parsed[drone_id] = list(payloads)
+    return parsed
 
 
 class BusyDrone(ValueError):
@@ -85,6 +101,7 @@ class Drone:
     terminal: OrderedDict[str, Command] = field(default_factory=OrderedDict)
     configured_tick: int = 0
     recovery_body: int | None = None
+    cargo: Cargo | None = None
 
     @property
     def resting_status(self) -> Literal["HOVERING", "IDLE"]:
@@ -118,9 +135,11 @@ class Fleet:
     def __init__(
         self, scene: Scene, ids: list[str], *, model: DroneModel = DroneModel.CF2X,
         gui: bool = False, gui_shadows: bool = False,
+        drone_payloads: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         if model not in (DroneModel.CF2X, DroneModel.CF2P):
             raise ValueError("机型须为 cf2x 或 cf2p")
+        payloads_by_drone = parse_drone_payloads(ids, drone_payloads if drone_payloads is not None else {})
         self.scene = scene
         self.model = model
         self.gui = gui
@@ -134,10 +153,14 @@ class Fleet:
         self.events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
         self.max_alt = scene.frame.max_alt
         self.fence = Polygon(scene.frame.geofence_polygon)
+        self.drop_zones = {zone.zone_id: Polygon(zone.polygon) for zone in scene.drop_zones}
         # 起飞点为机身和障碍物留出半径，飞行中则由 Bullet 检测真实接触。
         blocked = unary_union([Polygon(obstacle.polygon).buffer(RADIUS) for obstacle in scene.obstacles])
         self.landing_area = self.fence.buffer(-RADIUS).difference(blocked)
-        self.configure_fleet([FleetDroneConfiguration(drone_id=drone_id) for drone_id in ids])
+        self.configure_fleet([
+            FleetDroneConfiguration(drone_id=drone_id, payloads=payloads_by_drone.get(drone_id))
+            for drone_id in ids
+        ])
 
     @property
     def client(self) -> int | None:
@@ -204,7 +227,9 @@ class Fleet:
             self._rebuild()
         else:
             for config in configs:
-                self._write_pose(self.drones[config.drone_id])
+                drone = self.drones[config.drone_id]
+                self._write_pose(drone)
+                self._spawn_cargo(drone)
         return self.states()
 
     def _configure(self, config: FleetDroneConfiguration, home: XYZ) -> None:
@@ -215,6 +240,9 @@ class Fleet:
             )
         else:
             self._preempt(drone)
+            if drone.cargo is not None:
+                assert self.client is not None
+                drone.cargo.remove(self.client)
         if config.initial_pose is not None:
             drone.home_yaw = angle(config.initial_pose.yaw or 0.0)
         drone.home = drone.position = drone.hold = home
@@ -222,6 +250,10 @@ class Fleet:
         drone.battery_pct = config.battery_pct
         if config.payloads is not None:
             drone.payloads = list(config.payloads)
+        drone.cargo = (
+            Cargo((home[0], home[1], BOX_HALF_EXTENTS[2]))
+            if CARGO_DROPPER in drone.payloads else None
+        )
         drone.configured_tick = self.tick
         drone.recovery_body = None
         drone.observation[:] = 0
@@ -262,17 +294,20 @@ class Fleet:
                     drone.drone_id, (0, 0, 0.22), (0.1, 0.8, 1), parentObjectUniqueId=drone.body,
                     physicsClientId=client,
                 )
+        for drone in self.drones.values():
+            self._spawn_cargo(drone)
         if self.gui:
-            left, bottom, right, top = self.fence.bounds
-            center = ((left + right) / 2, (bottom + top) / 2, 0)
-            distance = max(2.0, max(right - left, top - bottom) * 0.92)
-            p.resetDebugVisualizerCamera(distance, 35, -48, center, physicsClientId=client)
             p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1, physicsClientId=client)
 
     def _write_pose(self, drone: Drone) -> None:
         state = drone.observation
         p.resetBasePositionAndOrientation(drone.body, state[:3], state[3:7], physicsClientId=self.client)
         p.resetBaseVelocity(drone.body, state[10:13], state[13:16], physicsClientId=self.client)
+
+    def _spawn_cargo(self, drone: Drone) -> None:
+        if drone.cargo is not None:
+            assert self.client is not None
+            drone.cargo.spawn(self.client, [aircraft.body for aircraft in self.drones.values()])
 
     @staticmethod
     def _reset_controller(drone: Drone) -> None:
@@ -311,6 +346,17 @@ class Fleet:
             raise KeyError(f"未知指令 {cmd_id}")
         return command.model_dump()
 
+    def unload_at_hover(self, drone_id: str) -> dict[str, Any]:
+        drone = self._require_drone(drone_id)
+        if drone.cargo is None or drone.cargo.drop_pose is not None:
+            raise ValueError("当前没有可卸下的模拟货箱")
+        if (drone.motion is not None or drone.resting_status != "HOVERING"
+                or np.linalg.norm(drone.observation[10:13]) >= 0.20):
+            raise ValueError("请在无人机停止执行指令并悬停后卸货")
+        return self.execute(drone_id, f"gui_drop_{uuid4().hex}", DROP_PAYLOAD, {
+            "point": drone.pose(), "duration": 0.25,
+        })
+
     def cancel(self, drone_id: str, cmd_id: str) -> dict[str, Any]:
         drone = self._require_drone(drone_id)
         if drone.motion is not None:
@@ -331,15 +377,41 @@ class Fleet:
             drone.recovery_body = None
         return {"accepted": True}
 
-    def step(self) -> None:
+    def step(self) -> list[dict[str, Any]]:
         self.tick += 1
         if self.env is None:
-            return
+            return []
         actions = np.array([self._control(drone) for drone in self.drones.values()])
         observations, _, _, _, _ = self.env.step(actions)
+        packets = []
         for drone, state in zip(self.drones.values(), observations, strict=True):
             drone.observation = state
+            packet = self._step_cargo(drone, state)
+            if packet is not None:
+                packets.append(packet)
             self._update(drone, state)
+        return packets
+
+    def _step_cargo(self, drone: Drone, state: NDArray[np.float64]) -> dict[str, Any] | None:
+        cargo = drone.cargo
+        if cargo is None:
+            return None
+        client = self.client
+        assert client is not None
+        if cargo.drop_pose is None:
+            x, y, z = map(float, state[:3])
+            cargo.follow(client, (x, y, z - self.ground_offset), state[10:13], float(state[9]), DT)
+            return None
+        landing = cargo.fall(client, DT)
+        if landing is None:
+            return None
+        zone_id = next((zone_id for zone_id, polygon in self.drop_zones.items()
+                        if landing["z"] <= GROUND_BOX_HEIGHT and intersects_xy(polygon, landing["x"], landing["y"])), None)
+        cargo.landing_result = {"landing_pose": landing, "in_drop_zone": zone_id is not None, "zone_id": zone_id}
+        return {"drone_id": drone.drone_id, "packet": {
+            "type": "cargo_dropped", "pose": landing, "drop_pose": cargo.drop_pose,
+            "in_drop_zone": zone_id is not None, "zone_id": zone_id,
+        }}
 
     def _build_motion(self, drone: Drone, command: Command, skill: str, params: dict[str, Any]) -> Motion | None:
         x, y, z = drone.position
@@ -357,6 +429,11 @@ class Fleet:
                     raise ValueError("无人机未挂载 cargo_dropper")
                 drop = DropPayload.model_validate(params)
                 target = drop.point
+                if drone.cargo is not None:
+                    if drone.cargo.drop_pose is not None:
+                        raise ValueError("本架次货箱已投放")
+                    if target.z < self.scene.frame.min_alt or target.z <= 0:
+                        raise ValueError("投放高度须满足场地最低飞行高度")
                 motion.speed = min(drop.speed, MAX_SPEED)
                 motion.duration = drop.duration
                 motion.payload_name = drop.payload_name
@@ -479,7 +556,8 @@ class Fleet:
         if motion is None and drone.recovery_body is None:
             return
         contacts = p.getContactPoints(bodyA=drone.body, physicsClientId=self.client)
-        obstacle_contacts = [hit for hit in contacts if hit[2] != self.ground and hit[8] <= 0]
+        cargo_bodies = {aircraft.cargo.body for aircraft in self.drones.values() if aircraft.cargo is not None}
+        obstacle_contacts = [hit for hit in contacts if hit[2] != self.ground and hit[2] not in cargo_bodies and hit[8] <= 0]
         departing = motion is not None and motion.skill == "LAND" and len(motion.waypoints) > 1
         recovering = motion is not None and (motion.skill == "HOVER" or departing)
         # 接触可能先于安全间距消失。仅在悬停或离墙段容许与同一个障碍延续接触。
@@ -549,13 +627,26 @@ class Fleet:
 
     def _hold_for_drop(self, drone: Drone, motion: Motion) -> None:
         assert motion.duration is not None
-        if motion.elapsed >= motion.duration:
-            motion.command.result = {
-                "dropped": True, "payload_name": motion.payload_name, "drop_pose": drone.pose(),
-            }
+        cargo = drone.cargo
+        if motion.elapsed < motion.duration:
+            hold_share = 0.25 if cargo is not None else 0.5
+            motion.command.progress = 0.5 + hold_share * motion.elapsed / motion.duration
+            return
+        if cargo is None:
+            pose = drone.pose()
+            motion.command.result = {"dropped": True, "payload_name": motion.payload_name, "drop_pose": pose,
+                                     "landing_pose": {**pose, "z": 0.0}}
+            self._finish_motion(drone, "SUCCEEDED")
+            return
+        if cargo.drop_pose is None:
+            assert self.client is not None
+            cargo.release(self.client, drone.pose(), [aircraft.body for aircraft in self.drones.values()])
+            motion.command.result.update(dropped=True, payload_name=motion.payload_name, drop_pose=cargo.drop_pose)
+        if cargo.landing_result is not None:
+            motion.command.result.update(cargo.landing_result)
             self._finish_motion(drone, "SUCCEEDED")
         else:
-            motion.command.progress = 0.5 + 0.5 * motion.elapsed / motion.duration
+            motion.command.progress = 0.75 + 0.25 * min(0.999, cargo.elapsed / MAX_FALL_SECONDS)
 
     @staticmethod
     def _hold_here(drone: Drone) -> None:

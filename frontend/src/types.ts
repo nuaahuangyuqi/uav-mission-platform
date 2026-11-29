@@ -41,7 +41,7 @@ export type Drone = {
   capabilities?: string[]; adapter_type?: string; home_pose?: PointENU | null;
 };
 export type DroneConnectSpec = {
-  drone_id: string; plugin_id?: string; base_url?: string; initial_pose?: PointENU; payloads?: string[]; config?: Config;
+  drone_id: string; plugin_id?: string; config?: Config;
 };
 export type ConnectRequest = { drones?: DroneConnectSpec[]; replace: boolean };
 export type ClockMode = 'sim' | 'realtime';

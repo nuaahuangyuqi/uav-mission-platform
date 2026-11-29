@@ -7,16 +7,13 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M14_FIX1_SMOOTHNESS_AND_TASK_PICKER`（前后端与 PyBullet 卡顿/返航闪现修复 + 多任务插件选择修复）
-* **当前子状态**：`M14_FIX1_ISSUED`（2026-11-29 已下发修复指令给 Codex，待执行与验收）
-
-### 当前修复核心目标与待查验收项（M14_FIX1）
-1. **修复前端与 PyBullet 显示卡顿及返航闪现**：
-   - 前端非运行态（如任务中止/结束后执行 `RTL` 返航或存在飞行中无人机）自动从 `2000ms` 轮询切为高频刷新（`250ms`），全部落地静止后恢复低频；
-   - `CesiumMapEngine.ts` 插值时长改为按帧间隔自适应（不再写死小于 250ms 的 150ms 导致走走停停）；优化 `coverageShapes` / `covered_cells` 缓存避免任务后期与返航阶段每帧全量重算卡顿；
-   - `pybullet_sim` 优化 GUI 主线程阻塞（空闲 `IDLE` / 返航 `RTL` 期间跳过冗余相机抓图与覆盖计算，避免主线程 `getCameraImage` 抢占渲染管线导致画面冻结后闪现，并检查 `RTL` 航向对齐平滑过渡）。
-2. **彻底修复多任务插件选择**：
-   - 排查并修复前端任务编排中无法切换不同任务插件的根因（含 `MissionDrawer.tsx` / `App.tsx` / `SchemaForm.tsx` 状态同步、禁用条件、可见性与规划器/表单联动刷新），用临时第二任务插件端到端验证可自由切换任务、切换表单 Schema 与兼容规划器，严守红线 6。
+* **当前所处阶段**：`M16_COVERAGE_AND_OCCLUSION_FIX`（搜索覆盖网格渲染防闪烁/防破面 + 3D 视野遮挡闭环修复）
+* **当前子状态**：`PROMPT_ISSUED`（2026-11-30 已向用户下发 Codex 修复指令；前序 `M16_FLEET_DECOUPLING` Codex 已在 `HANDOFF.md` 标记 `DONE`，待本轮一并回归验收）
+* **本次重点待查验收项**：
+  1. **前端 Cesium 覆盖渲染防闪烁与防 Z-Fighting**：`CesiumMapEngine.syncCoverage` 弃用逐条 `entities.remove/add` 异步重建，改用同步单 `Primitive`（`asynchronous: false` + `depthMask: false`）原子替换；`scene.ts` 拉开地表各层高程并将 `coverage` 置于 `site-floor`/`grid`/`task` 之上；`addCameraFootprints` 放宽至 `polygon.length >= 3`；
+  2. **PyBullet 高密度采样与 3D 视野遮挡**：`camera.py` 加密深度采样（解决远端斑驳漏格）、收紧地面高度容差至 `[-0.10, 0.12]`（剔除墙根误判）、结合 `scene.obstacles` 执行障碍物内点剔除 + 3D 视线遮挡校验 + 遮挡裁剪后的真实可见视野多边形 `footprint`；
+  3. **后端/监控器兜底遮挡与净空覆盖率**：`scheduler.py` 将 `map_obstacles` 随任务区写入 `blackboard`；`virtual_target_and_battery/plugin.py` 放宽 `CameraCoverage.footprint` 至 `min_length=3`、对 `ground_points` 做障碍物内点与 3D 视线遮挡兜底过滤、保证 `covered_cells` 严格单调累加，并在 `_coverage_ratios` 中按扣除障碍物后的净空地面面积统计覆盖率；
+  4. **验收门禁**：PyBullet 专项测试、后端 M9/M15 及相关回归测试、`frontend` 构建（`npm run build`）全绿，六大红线零违规。
 
 ---
 
@@ -31,7 +28,9 @@
 * **M11（后端工程底座加固与插件隔离）**：`APPROVED`（SQLite 持久化、坏插件隔离 + `/api/healthz`、`runtime: http` 远程规划器、`UMP_CLOCK_MODE` & `base_url` 去硬编码、`ws_stream` 版本节流；全量 `50 passed`、红线零命中）。
 * **M12（自定义原生动作原语 + 异构机群匹配 + 动态插单与持续循环）**：`APPROVED`（通用坐标递归转换、双仿真器原生闭环、同机能力载荷校验、`NEW_TASK_ITEM` 普通/抢占插单与持续循环巡逻；全量 `53 passed`、红线零命中）。
 * **M13（前端工程能力对齐 + 3 项地图渲染核心修复）**：`APPROVED`（固定 2m/10m 静态网格、glTF 起落架贴地与 150ms 同帧插值 + 地面投影环与地坪棱线、天地图 1～18 级容错保图、`/api/healthz` 刷新恢复运行态、结构化异构连接与右键动态调度浮卡；构建与红线全绿）。
-* **M14（前端地面站工作流重构 + 标绘/防呆/预设收官）**：`APPROVED`（2026-11-29 独立验收：`tsc --noEmit && vite build` 6.34s 零报错、红线 6 `CLEAN_ZERO_HITS`；非模态 3 步任务编排抽屉 + 独立场地/对齐弹窗 + 发射确认卡、标绘撤点/快捷键/实时边长面积 + RJSF 嵌套坐标选点、空域编辑草稿态批量保存、预检点击定位 + `CRITICAL` 持久横幅 + 增强时间轴联动 + 本地任务预设导入导出）。
+* **M14（前端地面站工作流重构 + 标绘/防呆/预设收官）**：`APPROVED`（非模态 3 步任务编排抽屉 + 独立场地/对齐弹窗 + 发射确认卡、标绘撤点/快捷键/实时边长面积 + RJSF 嵌套坐标选点、空域编辑草稿态批量保存、预检点击定位 + `CRITICAL` 持久横幅 + 增强时间轴联动 + 本地任务预设导入导出）。
+* **M14_FIX1（流畅度/返航闪现修复 + 多任务切换 + 实时相机提速与 2D 航向箭头）**：`APPROVED`（2026-11-29 独立验收：`simulators` `6 passed` (2.98s)、前端构建 1.53s 绿灯、源码零红线违规；非运行态返航动态高频轮询、Cesium 自适应帧间隔 180–420ms 插值、覆盖缓存、PyBullet GUI 停地/RTL 暂停周期相机 + RTL 并行平移偏航 + 按需 ~8Hz 相机预览提速、完整任务插件目录切换、2D 航向三角箭头）。
+* **M15（40×40m 多障碍场景 + 吊挂切绳自由落体 + 自动搜索投送插件闭环）**：`APPROVED`（2026-11-29：`18 passed` (58.17s)、红线全绿；Codex 完成 PyBullet 场景/货箱绳索自由落体/RGB-D `drop_zone` 检测与基础监控，Antigravity 依用户授权补齐 `cargo_search_delivery`、`cargo_search_delivery_planner`、`replan_on_detection` 及单/双机预设并跑通端到端自动搜投验证）。
 
 ---
 
@@ -39,4 +38,5 @@
 
 * **项目定位**：纯工程化实验室无人机任务规划与执行系统（不做实验回放与多算法对比）。
 * **职责边界**：无人机底层控制、航点跟踪、避障、多机防撞归执行端自主实现，不耦合进平台微内核。
-* **推进状态**：M1～M14 后端微内核、插件体系、双仿真器与完备化 Web 地面站控制台已全部闭环收官；建议用户可先 `git commit` 形成稳定基线，后续按实验室实际需求扩展真机适配器（PX4/ROS 2/动捕）、自定义业务插件或并发子机群调度。
+* **插件自包含原则**：所有新增任务与规划算法均以独立、自包含插件目录落在 `plugins/` 下（内部允许相对导入私有辅助模块），严禁向 `backend/src/ump/` 扩张共享算法库。
+* **推进状态**：M1～M14 底座闭环已完备；当前进入首批典型任务插件与场景落地，优先实现 M15（40×40m 多障碍视觉搜索 + 吊挂切绳单架次物资投送）。

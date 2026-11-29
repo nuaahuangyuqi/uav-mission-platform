@@ -4,7 +4,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from ump.core.models import DroneState, ExternalMap, FleetTransform, FrameConfig, PointENU, parse_external_map
+from ump.core.models import DroneState, ExternalMap, FleetTransform, FrameConfig, parse_external_map
 from ump.core.registry import PLUGIN_TYPES
 from ump.interfaces import DronePlugin
 
@@ -13,16 +13,12 @@ router = APIRouter(prefix="/api")
 
 class DroneConnectSpec(BaseModel):
     drone_id: str = Field(min_length=1)
-    initial_pose: PointENU | None = None
-    payloads: list[str] | None = None
-    base_url: str | None = None
     plugin_id: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
 
 
 class ConnectRequest(BaseModel):
     drone_ids: list[str] | None = Field(default=None, min_length=1)
-    base_url: str | None = None
     plugin_id: str | None = None
     frame: FrameConfig | None = None
     drones: list[DroneConnectSpec] | None = None
@@ -94,7 +90,7 @@ async def connect_drones(request: Request, body: ConnectRequest = ConnectRequest
             raise HTTPException(409, "任务运行中，机群连接暂不可修改")
         try:
             await platform.connect_drones(
-                body.drone_ids, base_url=body.base_url, plugin_id=body.plugin_id, frame=body.frame,
+                body.drone_ids, plugin_id=body.plugin_id, frame=body.frame,
                 drones=body.drones, replace=body.replace,
             )
         except (KeyError, ValueError) as exc:

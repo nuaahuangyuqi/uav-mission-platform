@@ -1,0 +1,120 @@
+# UMP 平台一键启停配置文件
+# 运行方式：./scripts/launch.py
+# 常用临时覆盖示例（不修改本文件）：
+#   ./scripts/launch.py --only frontend                 # 仅重启前端
+#   ./scripts/launch.py --only simulator,backend        # 仅重启仿真器与后端
+#   ./scripts/launch.py --stop backend                  # 仅关闭后端
+#   ./scripts/launch.py --stop all                      # 关闭全部服务端口
+#   ./scripts/launch.py --sim simple                    # 临时切换轻量级运动学仿真器
+#   ./scripts/launch.py --preset search                 # 临时切换 PyBullet 默认搜索场景
+#   ./scripts/launch.py --preset cargo_delivery         # 临时切换 PyBullet 物资投送场景
+#   ./scripts/launch.py --bg                            # 后台模式启动（启动后立即返回终端）
+#   ./scripts/launch.py --dry-run                       # 仅预览清理端口与启动命令，不实际执行
+
+# 运行模式：
+#   foreground - 前台运行，实时汇总日志，按 Ctrl+C 停止本次启动的全部服务
+#   background - 后台常驻，日志写入 experiments/launch_logs/，待端口就绪后返回终端
+run_mode: foreground
+
+# 启动某服务前，是否自动关闭占用其目标端口的进程
+kill_occupied_ports: true
+
+# Conda ump 环境 Python 路径（用于启动仿真器与后端）
+python_bin: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python
+
+# ------------------------------------------------------------
+# 1. 各模块启停选择（每个模块可选：start | stop | skip）
+#    - start: 释放占用端口（若开启 kill_occupied_ports）并启动
+#    - stop : 仅关闭占用该模块端口的进程，不启动
+#    - skip : 保持原状（既不关闭也不启动）
+# ------------------------------------------------------------
+services:
+  simulator: start
+  backend: start
+  frontend: start
+
+# ------------------------------------------------------------
+# 2. 仿真器配置
+# ------------------------------------------------------------
+simulator:
+  # 仿真器类型：
+  #   pybullet - PyBullet RGB-D 四旋翼动力学仿真器
+  #   simple   - 轻量级运动学仿真器（支持倍速）
+  type: pybullet
+  host: 127.0.0.1
+  port: 9200
+  startup_timeout_sec: 30
+
+  # --- (A) 轻量级运动学仿真器（type: simple 时生效）---
+  simple:
+    time_scale: 5.0
+    drones: [uav_1, uav_2]
+    initial_positions: {}            # 例如：{uav_2: [8, 0, 0]}
+    geofence_bounds: null            # 例如：[-24, -24, 24, 24]
+    max_altitude: null               # 例如：20.0
+
+  # --- (B) PyBullet 物理与视觉仿真器（type: pybullet 时生效）---
+  pybullet:
+    # 选择场景预设（名称对应下方 presets 中的键）：
+    #   search                - 默认搜索场景（48×48m 室内实验场，3 障碍 + 3 红球目标）
+    #   cargo_delivery        - 物资投送场景（80×80m 围栏 / 40×40m 9 障碍 + 2 投放区，双机）
+    #   cargo_delivery_single - 物资投送场景（同上，单机 uav_1）
+    preset: cargo_delivery
+
+    # 通用默认参数（均可在下方具体 preset 中按场景单独覆盖）
+    gui: true                        # true 开启原生 3D GUI 窗口，false 为无头模式
+    gui_shadows: false               # GUI 实时阴影（开启会降低帧率）
+    drone_model: cf2x                # 机型：cf2x | cf2p
+    camera_width: 160
+    camera_height: 120
+    camera_pitch_deg: 45.0
+    camera_hz: null                  # null 表示沿用默认（GUI 2Hz / 无头 3Hz）
+    preview_hz: 10.0
+    # 按机配置载荷。添加 cargo_dropper 即挂载货箱并获得 DROP_PAYLOAD，未指定的无人机默认挂相机。
+    drone_payloads: {}
+
+    # 场景预设列表（可自由增删或覆盖任意 PyBullet 参数）
+    presets:
+      search:
+        description: 默认搜索场景（48×48m 室内实验场，3 障碍 + 3 红球）
+        scene: null                  # null 表示使用 pybullet_sim 内置默认实验场
+        drones: [uav_1, uav_2]
+        drone_payloads:
+          uav_1: [rgbd_camera]
+          uav_2: [rgbd_camera]
+      cargo_delivery:
+        description: 40×40m 多障碍搜索与物资投送场景（双机）
+        scene: simulators/pybullet_multirotor_sim/scenes/cargo_search_delivery_40x40.json
+        drones: [uav_1, uav_2]
+        drone_payloads:
+          uav_1: [rgbd_camera, cargo_dropper]
+          uav_2: [rgbd_camera, cargo_dropper]
+      cargo_delivery_single:
+        description: 40×40m 多障碍搜索与物资投送场景（单机）
+        scene: simulators/pybullet_multirotor_sim/scenes/cargo_search_delivery_40x40.json
+        drones: [uav_1]
+        drone_payloads:
+          uav_1: [rgbd_camera, cargo_dropper]
+
+# ------------------------------------------------------------
+# 3. 后端服务配置（FastAPI / Uvicorn）
+# ------------------------------------------------------------
+backend:
+  host: 127.0.0.1
+  port: 8000                         # 若修改端口，请同步更新 frontend/vite.config.mts 中的代理地址
+  startup_timeout_sec: 15
+  clock_mode: sim                    # sim | realtime
+  auto_connect_sim: true             # 启动时是否自动连接仿真机群
+  sync_sim_drones: true              # true 时自动将 UMP_DEFAULT_DRONES 同步为当前仿真器机群
+  reload: false                      # 是否启用 uvicorn --reload 热重载
+  db_path: null                      # null 使用默认 SQLite；设为 ":memory:" 每次干净启动
+  maps_dir: null                     # 可选：启动时自动扫描的外部地图目录
+  env: {}                            # 额外透传给后端的环境变量
+
+# ------------------------------------------------------------
+# 4. 前端控制台配置（Vite + React）
+# ------------------------------------------------------------
+frontend:
+  host: 127.0.0.1
+  port: 5173
+  startup_timeout_sec: 15

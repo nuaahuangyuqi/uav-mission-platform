@@ -4,7 +4,7 @@ import type { EntitySelection, MapSceneSnapshot } from './types';
 export const DEFAULT_ORIGIN: Origin = { lon: 118.789846, lat: 31.938635, alt_amsl: 0 };
 export const DRONE_FOOTPRINT_M = 0.30;
 export const originOf = (scene?: MapSceneSnapshot) => scene?.frame.geo_origin ?? DEFAULT_ORIGIN;
-export const ground = { floor: 0, solid: .005, grid: .01, coverage: .015, task: .02, fence: .025, footprint: .03 };
+export const ground = { floor: 0, solid: .01, grid: .03, task: .05, coverage: .09, fence: .13, footprint: .16 };
 export const flatPoints = (points: XY[], z = 0): PointENU[] => points.map(([x, y]) => ({ x, y, z }));
 export const entityKey = (kind: EntitySelection['kind'], id: string) => kind + ':' + id;
 export type Shape = {
@@ -35,7 +35,7 @@ export function createCoverageCache() {
     }
     const rows = new Map<number, number[]>();
     for (const [x, y] of cells) {
-      const column = Math.floor(x / size), row = Math.floor(y / size);
+      const column = Math.floor(x / size + 1e-6), row = Math.floor(y / size + 1e-6);
       const columns = rows.get(row);
       if (columns) columns.push(column);
       else rows.set(row, [column]);
@@ -63,9 +63,9 @@ function addCameraFootprints(scene: MapSceneSnapshot, shapes: Shape[]) {
   if (!coverage) return;
   for (const drone of scene.drones) {
     const polygon = coverage.camera_footprints?.[drone.drone_id];
-    if (polygon?.length === 4 && drone.status !== 'OFFLINE' && drone.pose.z > 0) {
+    if (polygon && polygon.length >= 3 && drone.status !== 'OFFLINE' && drone.pose.z > 0) {
       shapes.push({ key: 'footprint-' + drone.drone_id, color: '#80d8ff', polygon: true, dash: true,
-        points: flatPoints(polygon, ground.fence) });
+        points: flatPoints(polygon, ground.footprint) });
     }
   }
 }
@@ -77,14 +77,18 @@ export function sceneShapes(scene: MapSceneSnapshot, covered: Shape[] = emptyCov
     shapes.push({ key: 'site-floor', points: flatPoints(frame.geofence_polygon, ground.floor), polygon: true,
       fillOnly: true, color: scene.theme === 'light' ? '#7b929b' : '#506574', opacity: .22 });
   }
-  if (layers.coverage) {
-    shapes.push(...covered);
-    addCameraFootprints(scene, shapes);
+  if (layers.items) for (const item of scene.items) {
+    if (item.kind !== 'area') continue;
+    shapes.push({ key: entityKey('item', item.item_id), polygon: true,
+      points: item.geometry.map(point => ({ ...point, z: ground.task })), color: '#40e2cf',
+      label: item.item_id, selection: { id: item.item_id, kind: 'item' } });
   }
+  if (layers.coverage) shapes.push(...covered);
   if (layers.fence && frame.geofence_polygon.length > 1) {
     const points = flatPoints(frame.geofence_polygon, ground.fence);
     shapes.push({ key: 'fence', points: [...points, points[0]], color: '#f4c477', dash: true });
   }
+  if (layers.coverage) addCameraFootprints(scene, shapes);
   if (layers.obstacles) {
     const known = new Set(scene.obstacles.map(obstacle => JSON.stringify(obstacle.polygon)));
     for (const [index, polygon] of frame.no_fly_zones.entries()) {
@@ -100,9 +104,9 @@ export function sceneShapes(scene: MapSceneSnapshot, covered: Shape[] = emptyCov
     }
   }
   if (layers.items) for (const item of scene.items) {
-    shapes.push({ key: entityKey('item', item.item_id), polygon: item.kind === 'area',
-      points: item.kind === 'area' ? item.geometry.map(point => ({ ...point, z: ground.task })) : item.geometry,
-      color: item.kind === 'area' ? '#40e2cf' : item.kind === 'corridor' ? '#6caaff' : '#ffc26a',
+    if (item.kind === 'area') continue;
+    shapes.push({ key: entityKey('item', item.item_id), points: item.geometry,
+      color: item.kind === 'corridor' ? '#6caaff' : '#ffc26a',
       label: item.item_id, selection: { id: item.item_id, kind: 'item' } });
   }
   if (layers.plan && scene.plan?.waypoints) {

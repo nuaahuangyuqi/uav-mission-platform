@@ -1,0 +1,32 @@
+{
+  "name": "M15 双机分区视觉搜索",
+  "setup": {
+    "drone_ids": ["uav_1", "uav_2"],
+    "task_plugin_id": "search_and_inspect",
+    "task_config": {"required_payloads": ["rgbd_camera"]},
+    "planner_plugin_id": "fov_obstacle_planner",
+    "planner_config": {"takeoff_altitude": 3.2},
+    "monitors": [
+      {"plugin_id": "cargo_delivery_monitor", "config": {}},
+      {"plugin_id": "virtual_target_and_battery", "config": {"enable_rgbd": false, "low_battery_pct": 0}}
+    ],
+    "items": [
+      {
+        "item_id": "search_south",
+        "kind": "area",
+        "geometry": [
+          {"x": -20, "y": -20, "z": 3.2}, {"x": 20, "y": -20, "z": 3.2},
+          {"x": 20, "y": 0, "z": 3.2}, {"x": -20, "y": 0, "z": 3.2}
+        ]
+      },
+      {
+        "item_id": "search_north",
+        "kind": "area",
+        "geometry": [
+          {"x": -20, "y": 0, "z": 3.2}, {"x": 20, "y": 0, "z": 3.2},
+          {"x": 20, "y": 20, "z": 3.2}, {"x": -20, "y": 20, "z": 3.2}
+        ]
+      }
+    ]
+  }
+}

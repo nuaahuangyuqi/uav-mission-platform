@@ -12,7 +12,8 @@ import uvicorn
 from gym_pybullet_drones.utils.enums import DroneModel
 
 from .camera import HEIGHT, WIDTH, Camera
-from .flight import DT, Fleet
+from .flight import DT, Fleet, parse_drone_payloads
+from .gui import GuiControls
 from .scene import Scene, load_scene
 from .service import DEFAULT_PREVIEW_HZ, Simulation, create_app
 
@@ -20,6 +21,7 @@ from .service import DEFAULT_PREVIEW_HZ, Simulation, create_app
 def run(
     scene: Scene, ids: list[str], *, host: str, port: int, gui: bool, gui_shadows: bool,
     drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float, preview_hz: float,
+    drone_payloads: dict[str, list[str]] | None = None,
 ) -> None:
     stopped = Event()
 
@@ -30,10 +32,11 @@ def run(
         signal.signal(sig, stop)
 
     # Cocoa 窗口、物理与相机都由主线程拥有，HTTP 守护线程通过请求队列交接。
-    fleet = Fleet(scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows)
+    fleet = Fleet(scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows, drone_payloads=drone_payloads)
     try:
-        camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui)
+        camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui, obstacles=scene.obstacles)
         simulation = Simulation(fleet, camera, camera_hz=camera_hz, preview_hz=preview_hz)
+        controls = GuiControls() if gui else None
         app = create_app(simulation, scene.export_map())
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=2))
         thread = Thread(target=server.run, daemon=True, name="pybullet-http")
@@ -45,6 +48,8 @@ def run(
                     break
                 started = perf_counter()
                 simulation.step()
+                if controls is not None:
+                    controls.step(fleet)
                 # 每次从本次开始时间配速，慢帧之后不追赶；协议时钟只数控制 tick。
                 stopped.wait(max(0.0, DT - (perf_counter() - started)))
         finally:
@@ -63,6 +68,7 @@ def main() -> None:
     parser.add_argument("--gui", action="store_true")
     parser.add_argument("--gui-shadows", action="store_true", help="在 GUI 中启用实时阴影")
     parser.add_argument("--drones", default="uav_1,uav_2")
+    parser.add_argument("--drone-payloads", default="{}", help="无人机 ID 到载荷列表的 JSON 对象")
     parser.add_argument("--drone-model", choices=("cf2x", "cf2p"), default="cf2x")
     parser.add_argument("--scene", type=Path)
     parser.add_argument("--camera-pitch-deg", type=float, default=45.0)
@@ -85,6 +91,7 @@ def main() -> None:
     if not isfinite(args.preview_hz) or args.preview_hz <= 0:
         parser.error("--preview-hz 须为有限正数")
     try:
+        drone_payloads = parse_drone_payloads(ids, json.loads(args.drone_payloads))
         scene = load_scene(args.scene)
         if args.export_map is not None:
             args.export_map.write_text(json.dumps(scene.export_map(), ensure_ascii=False, indent=2) + "\n",
@@ -94,7 +101,7 @@ def main() -> None:
             scene, ids, host=args.host, port=args.port, gui=args.gui, gui_shadows=args.gui_shadows,
             drone_model=DroneModel(args.drone_model), pitch=args.camera_pitch_deg,
             camera_width=args.camera_width, camera_height=args.camera_height, camera_hz=camera_hz,
-            preview_hz=args.preview_hz,
+            preview_hz=args.preview_hz, drone_payloads=drone_payloads,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

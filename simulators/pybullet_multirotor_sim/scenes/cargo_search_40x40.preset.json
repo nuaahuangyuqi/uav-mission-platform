@@ -1,0 +1,21 @@
+{
+  "name": "M15 中央 40×40 米视觉搜索",
+  "setup": {
+    "drone_ids": ["uav_1"],
+    "task_plugin_id": "search_and_inspect",
+    "task_config": {
+      "search_polygon": [[-20, -20], [20, -20], [20, 20], [-20, 20]],
+      "search_altitude": 3.2,
+      "required_payloads": ["rgbd_camera"]
+    },
+    "planner_plugin_id": "fov_obstacle_planner",
+    "planner_config": {
+      "takeoff_altitude": 3.2
+    },
+    "monitors": [
+      {"plugin_id": "cargo_delivery_monitor", "config": {}},
+      {"plugin_id": "virtual_target_and_battery", "config": {"enable_rgbd": false, "low_battery_pct": 0}}
+    ],
+    "items": []
+  }
+}

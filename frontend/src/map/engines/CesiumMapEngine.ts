@@ -1,4 +1,4 @@
-import type { BoundingSphere, Cartesian2, Cartesian3, ConstantPositionProperty, ConstantProperty, Entity, Matrix4, Model, Polyline, PolylineCollection, ScreenSpaceEventHandler, Viewer } from 'cesium';
+import type { BoundingSphere, Cartesian2, Cartesian3, ConstantPositionProperty, ConstantProperty, Entity, Matrix4, Model, Polyline, PolylineCollection, Primitive, ScreenSpaceEventHandler, Viewer } from 'cesium';
 import type { Drone } from '../../types';
 import { llaToEnu } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
@@ -59,7 +59,7 @@ export class CesiumMapEngine implements IMapEngine {
   private shapeSignatures = new Map<string, string>();
   private readCoverage = createCoverageCache();
   private drawnCoverage?: Shape[];
-  private coverageEntities = new Map<string, { shape: Shape; entity: Entity }>();
+  private coveragePrimitive?: Primitive;
   private aircraftLines!: PolylineCollection;
   private aircraft = new Map<string, Aircraft>();
   private movingAircraft = new Set<string>();
@@ -123,6 +123,8 @@ export class CesiumMapEngine implements IMapEngine {
     this.events?.destroy();
     if (this.viewer && !this.viewer.isDestroyed()) this.viewer.destroy();
     this.viewer = undefined;
+    this.coveragePrimitive = undefined;
+    this.drawnCoverage = undefined;
     this.entities.clear();
     this.models.clear();
   }
@@ -171,6 +173,8 @@ export class CesiumMapEngine implements IMapEngine {
         const line = shape.dash ? new C.PolylineDashMaterialProperty({ color, dashLength: 14 }) : color;
         const positions = shape.points.map(point => this.cartesian(point));
         const outline = shape.polygon && positions.length > 2 ? [...positions, positions[0]] : positions;
+        // 实体障碍物写入深度，才能挡住视线后方的半透明覆盖网格。
+        const opacity = shape.height && shape.selection?.kind === 'obstacle' ? 1 : shape.opacity ?? (shape.height ? .28 : .2);
         // 草稿随鼠标更新，直接移动预览折线，避免异步重建实体时只能看到顶点。
         if (id === 'draft') { this.draftLine.positions = positions; redraw = true; }
         mark(id, {
@@ -179,7 +183,7 @@ export class CesiumMapEngine implements IMapEngine {
             polygon: {
               hierarchy: new C.PolygonHierarchy(shape.height
                 ? shape.points.map(point => this.cartesian({ ...point, z: shape.height! })) : positions),
-              material: color.withAlpha(shape.opacity ?? (shape.height ? .28 : .2)),
+              material: color.withAlpha(opacity),
               perPositionHeight: true, arcType: C.ArcType.NONE,
               extrudedHeight: shape.height ? originOf(scene).alt_amsl + ground.solid : undefined,
               outline: shape.outline, outlineColor: color,
@@ -427,31 +431,26 @@ export class CesiumMapEngine implements IMapEngine {
 
   private syncCoverage(shapes: Shape[], originChanged: boolean) {
     if (!originChanged && shapes === this.drawnCoverage) return false;
-    this.drawnCoverage = shapes;
-    const entities = this.viewer!.entities;
     const C = this.cesium;
-    const keys = new Set<string>();
-    for (const shape of shapes) {
-      const { key, points } = shape;
-      keys.add(key);
-      const previous = this.coverageEntities.get(key);
-      if (previous) {
-        const old = previous.shape.points;
-        // 矩形的两个对角点足以判别同一个覆盖块的范围。
-        if (!originChanged && [0, 2].every(i => old[i].x === points[i].x && old[i].y === points[i].y)) continue;
-        entities.remove(previous.entity);
-      }
-      const entity = entities.add({ id: key, polygon: {
-        hierarchy: new C.PolygonHierarchy(points.map(point => this.cartesian(point))),
-        material: C.Color.fromCssColorString(shape.color).withAlpha(.2),
-        perPositionHeight: true, arcType: C.ArcType.NONE,
-      } });
-      this.coverageEntities.set(key, { shape, entity });
-    }
-    for (const [key, entry] of this.coverageEntities) if (!keys.has(key)) {
-      entities.remove(entry.entity);
-      this.coverageEntities.delete(key);
-    }
+    const primitives = this.viewer!.scene.primitives;
+    const previous = this.coveragePrimitive;
+    // 同一帧先加新批次，再删旧批次，避免 Entity 在异步生成几何时留出空帧。
+    this.coveragePrimitive = shapes.length ? primitives.add(new C.Primitive({
+      geometryInstances: shapes.map(shape => new C.GeometryInstance({
+        geometry: new C.PolygonGeometry({
+          polygonHierarchy: new C.PolygonHierarchy(shape.points.map(point => this.cartesian(point))),
+          vertexFormat: C.PerInstanceColorAppearance.FLAT_VERTEX_FORMAT,
+          perPositionHeight: true, arcType: C.ArcType.NONE,
+        }),
+        attributes: { color: C.ColorGeometryInstanceAttribute.fromColor(C.Color.fromCssColorString(shape.color).withAlpha(.2)) },
+      })),
+      appearance: new C.PerInstanceColorAppearance({
+        flat: true, translucent: true, renderState: { depthTest: { enabled: true }, depthMask: false },
+      }),
+      asynchronous: false, allowPicking: false,
+    })) : undefined;
+    if (previous) primitives.remove(previous);
+    this.drawnCoverage = shapes;
     return true;
   }
 

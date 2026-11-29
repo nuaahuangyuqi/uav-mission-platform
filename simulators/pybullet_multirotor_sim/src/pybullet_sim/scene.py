@@ -6,6 +6,7 @@ import pybullet as p
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from shapely import constrained_delaunay_triangles
 from shapely.geometry import Point, Polygon
+from shapely.geometry.base import BaseGeometry
 
 XY = tuple[float, float]
 XYZ = tuple[float, float, float]
@@ -38,6 +39,22 @@ class Obstacle(SceneModel):
     name: str = Field(min_length=1)
     polygon: list[XY]
     height: float = Field(gt=0)
+    color: tuple[float, float, float, float] | None = None
+
+    _validate_polygon = field_validator("polygon")(validate_polygon)
+
+    @field_validator("color")
+    @classmethod
+    def validate_color(cls, value: tuple[float, float, float, float] | None) -> tuple[float, float, float, float] | None:
+        if value is not None and not all(0 <= channel <= 1 for channel in value):
+            raise ValueError("障碍物颜色的 RGBA 通道须在 0 到 1 之间")
+        return value
+
+
+class DropZone(SceneModel):
+    zone_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    polygon: list[XY]
 
     _validate_polygon = field_validator("polygon")(validate_polygon)
 
@@ -55,6 +72,7 @@ class Scene(SceneModel):
     frame: SceneFrame
     obstacles: list[Obstacle] = Field(default_factory=list)
     targets: list[RedBall] = Field(default_factory=list)
+    drop_zones: list[DropZone] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_geometry(self) -> Self:
@@ -70,10 +88,18 @@ class Scene(SceneModel):
             footprint = Point(item.x, item.y).buffer(item.radius)
             if not fence.covers(footprint) or any(shape.intersects(footprint) for shape in obstacles):
                 raise ValueError("红球须位于围栏内且不与障碍物相交")
+        if len({zone.zone_id for zone in self.drop_zones}) != len(self.drop_zones):
+            raise ValueError("投放区 ID 须唯一")
+        for zone in self.drop_zones:
+            footprint = Polygon(zone.polygon)
+            if not fence.covers(footprint) or any(shape.intersects(footprint) for shape in obstacles):
+                raise ValueError("投放区须位于围栏内且不与障碍物相交")
         return self
 
     def export_map(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", include={"map_id", "name", "crs", "frame", "obstacles"})
+        return self.model_dump(
+            mode="json", include={"map_id", "name", "crs", "frame", "obstacles"}, exclude_none=True,
+        )
 
 
 def load_scene(path: Path | None) -> Scene:
@@ -111,12 +137,40 @@ def build_scene(scene: Scene, client: int) -> int:
                  (0.3, 0.43, 0.47, 1), yaw=atan2(dy, dx), collision=False)
     for obstacle in scene.obstacles:
         _build_obstacle(client, obstacle)
+    for zone in scene.drop_zones:
+        _build_drop_zone(client, Polygon(zone.polygon))
     for target in scene.targets:
         visual = p.createVisualShape(p.GEOM_SPHERE, radius=target.radius, rgbaColor=(1, 0, 0, 1),
                                      physicsClientId=client)
         p.createMultiBody(baseVisualShapeIndex=visual, basePosition=(target.x, target.y, target.radius),
                           physicsClientId=client)
     return ground
+
+
+def _build_drop_zone(client: int, polygon: Polygon) -> None:
+    def paint(shape: BaseGeometry, z: float, color: tuple[float, float, float, float]) -> None:
+        vertices: list[XYZ] = []
+        for face in constrained_delaunay_triangles(shape).geoms:
+            ring = face.exterior
+            points = list(ring.coords)[:3]
+            if not ring.is_ccw:
+                points.reverse()
+            vertices.extend((x, y, z) for x, y in points)
+        if not vertices:
+            return
+        visual = p.createVisualShape(
+            p.GEOM_MESH, vertices=vertices, indices=list(range(len(vertices))), rgbaColor=color,
+            physicsClientId=client,
+        )
+        p.createMultiBody(baseVisualShapeIndex=visual, physicsClientId=client)
+
+    # 三层网格紧贴地面，任意轮廓的投放区都只有视觉体。
+    paint(polygon, 0.006, (0.91, 0.91, 0.89, 1))
+    paint(polygon.buffer(-0.08, join_style="mitre"), 0.008, (0.18, 0.20, 0.22, 1))
+    center = polygon.centroid
+    if not polygon.covers(center):
+        center = polygon.representative_point()
+    paint(polygon.intersection(center.buffer(0.7, cap_style="square")), 0.012, (0.98, 0.78, 0.06, 1))
 
 
 def _box(
@@ -157,6 +211,7 @@ def _build_obstacle(client: int, obstacle: Obstacle) -> None:
         physicsClientId=client,
     )
     visual = p.createVisualShape(
-        p.GEOM_MESH, vertices=vertices, indices=indices, rgbaColor=WALL_COLOR, physicsClientId=client,
+        p.GEOM_MESH, vertices=vertices, indices=indices, rgbaColor=obstacle.color or WALL_COLOR,
+        physicsClientId=client,
     )
     p.createMultiBody(baseCollisionShapeIndex=shape, baseVisualShapeIndex=visual, physicsClientId=client)

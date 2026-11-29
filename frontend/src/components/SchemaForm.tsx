@@ -133,14 +133,16 @@ function adaptSchema(schema: RJSFSchema): RJSFSchema {
   return translated;
 }
 
-export default function SchemaForm({ plugin, value, onChange, idPrefix, pickMapPoint }: {
+export default function SchemaForm({ plugin, value, onChange, idPrefix, pickMapPoint, populateDefaults = true }: {
   plugin: Plugin; value: Config; onChange: (value: Config) => void; idPrefix: string; pickMapPoint?: PickMapPoint;
+  populateDefaults?: boolean;
 }) {
   const schema = useMemo(() => adaptSchema(plugin.config_json_schema), [plugin.config_json_schema]);
   return <Form<Config, RJSFSchema, PointFormContext> key={plugin.id} schema={schema} validator={validator} idPrefix={idPrefix}
     fields={pickMapPoint && pointFields} formContext={{ pickMapPoint }}
     templates={templates} translateString={translate} transformErrors={translateErrors} liveValidate onSubmit={() => {}}
     formData={value} onChange={event => onChange(event.formData ?? {})}
+    experimental_defaultFormStateBehavior={populateDefaults ? undefined : { emptyObjectFields: 'skipDefaults' }}
     uiSchema={{ 'ui:submitButtonOptions': { norender: true } }}
     showErrorList={false} noHtml5Validate />;
 }

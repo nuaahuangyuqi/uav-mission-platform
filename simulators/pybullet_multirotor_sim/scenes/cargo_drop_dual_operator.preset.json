@@ -1,0 +1,28 @@
+{
+  "name": "M15 双机指定点模拟投送",
+  "setup": {
+    "drone_ids": ["uav_1", "uav_2"],
+    "task_plugin_id": "search_and_inspect",
+    "task_config": {"required_payloads": ["cargo_dropper"]},
+    "planner_plugin_id": "greedy_event_planner",
+    "planner_config": {"takeoff_altitude": 2.5},
+    "monitors": [
+      {"plugin_id": "cargo_delivery_monitor", "config": {}},
+      {"plugin_id": "virtual_target_and_battery", "config": {"enable_rgbd": false, "low_battery_pct": 0}}
+    ],
+    "items": [
+      {
+        "item_id": "operator_drop_south",
+        "kind": "point",
+        "geometry": [{"x": 0, "y": -14, "z": 2.5}],
+        "metadata": {"native_skill": "DROP_PAYLOAD", "skill_params": {"duration": 0.5}}
+      },
+      {
+        "item_id": "operator_drop_north",
+        "kind": "point",
+        "geometry": [{"x": 0, "y": 20, "z": 2.5}],
+        "metadata": {"native_skill": "DROP_PAYLOAD", "skill_params": {"duration": 0.5}}
+      }
+    ]
+  }
+}

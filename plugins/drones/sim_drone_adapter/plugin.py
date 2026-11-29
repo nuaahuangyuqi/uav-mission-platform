@@ -7,14 +7,14 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 from websockets.asyncio.client import connect as connect_ws
 from websockets.exceptions import WebSocketException
 
 from ump.core.clock import ClockProvider, SimClock
 from ump.core.models import DroneState, FrameConfig, GeoOrigin, GeoTransformer, PointENU
 from ump.core.world_store import WorldStore
-from ump.interfaces import DronePlugin, L0_REQUIRED_SKILLS, ProgressCallback
+from ump.interfaces import DronePlugin, ProgressCallback
 from ump.interfaces.drone_plugin import PayloadCallback
 
 logger = logging.getLogger(__name__)
@@ -24,22 +24,26 @@ Signal = float | dict[str, Any] | None
 class SimDroneConfig(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    base_url: AnyHttpUrl = Field(default="http://127.0.0.1:9200", validate_default=True)
-    drone_id: str = Field(default="uav_1", min_length=1)
-    request_timeout_sec: float = Field(default=2.0, gt=0)
-    reconnect_delay_sec: float = Field(default=0.2, gt=0)
-    reconcile_interval_sec: float = Field(default=2.0, gt=0)
-    command_timeout_sec: float = Field(default=120.0, gt=0)
-    wire_geo_origin: GeoOrigin | None = None
-    initial_pose: PointENU | None = None
-    payloads: list[str] | None = None
-
-    @field_validator("initial_pose")
-    @classmethod
-    def require_ground(cls, pose: PointENU | None) -> PointENU | None:
-        if pose is not None and pose.z != 0.0:
-            raise ValueError("仿真初始起飞点 z 须为 0")
-        return pose
+    base_url: AnyHttpUrl = Field(
+        default="http://127.0.0.1:9200", validate_default=True,
+        title="执行端地址", description="提供无人机状态与指令接口的 HTTP 服务。留空沿用平台连接设置。",
+    )
+    drone_id: str = Field(default="uav_1", min_length=1, title="无人机 ID", description="执行端上报的机号。")
+    request_timeout_sec: float = Field(
+        default=2.0, gt=0, title="请求超时（秒）", description="单次网络请求和等待首帧遥测的时限。",
+    )
+    reconnect_delay_sec: float = Field(
+        default=0.2, gt=0, title="遥测重连间隔（秒）", description="遥测断开后再次连接前的等待时间。",
+    )
+    reconcile_interval_sec: float = Field(
+        default=2.0, gt=0, title="指令对账间隔（秒）", description="遥测缺少指令更新时查询执行端状态的间隔。",
+    )
+    command_timeout_sec: float = Field(
+        default=120.0, gt=0, title="指令超时（秒）", description="有限时长指令的最长等待时间。",
+    )
+    wire_geo_origin: GeoOrigin | None = Field(
+        default=None, title="执行端大地原点", description="使用不同室外 ENU 原点时，用于换算执行端与任务坐标。",
+    )
 
 
 class SimDroneAdapter(DronePlugin):
@@ -79,17 +83,10 @@ class SimDroneAdapter(DronePlugin):
         self._http = httpx.AsyncClient(base_url=url, timeout=options.request_timeout_sec, trust_env=False)
         ready = asyncio.Event()
         try:
-            setup = options.model_dump(mode="json", include={"initial_pose", "payloads"}, exclude_none=True)
-            if "initial_pose" not in setup:
-                response = await self._http.get("/drones")
-                response.raise_for_status()
-                current = next((state for state in json.loads(response.content)
-                                if state["drone_id"] == self.drone_id), None)
-            else:
-                current = None
-            if current is None or "payloads" in setup and setup["payloads"] != current.get("payloads"):
-                response = await self._http.post(f"{self._drone_path}/configure", json=setup)
-                response.raise_for_status()
+            response = await self._http.get("/drones")
+            response.raise_for_status()
+            if not any(state["drone_id"] == self.drone_id for state in json.loads(response.content)):
+                raise ValueError(f"执行端未找到无人机 {self.drone_id}")
             self._reader = asyncio.create_task(self._read_telemetry(ready))
             await asyncio.wait_for(ready.wait(), options.request_timeout_sec)
         except (httpx.HTTPError, ValueError, TimeoutError, asyncio.CancelledError):
@@ -204,7 +201,7 @@ class SimDroneAdapter(DronePlugin):
 
     def get_capabilities(self) -> tuple[list[str], list[str]]:
         if self._latest is None:
-            return list(L0_REQUIRED_SKILLS), []
+            return [], []
         return list(self._latest.capabilities), list(self._latest.payloads)
 
     @property
@@ -249,20 +246,26 @@ class SimDroneAdapter(DronePlugin):
             await asyncio.sleep(self._config.reconnect_delay_sec)
 
     async def _forward_payload(self, packet: dict[str, Any]) -> None:
-        if packet.get("type") == "vision_detection":
+        packet_type = packet.get("type")
+        if packet_type in {"vision_detection", "cargo_dropped"}:
+            names = ("pose", "drop_pose") if packet_type == "cargo_dropped" else ("pose",)
             try:
-                pose = PointENU.model_validate(packet.get("pose"))
+                poses = {name: PointENU.model_validate(packet.get(name)) for name in names}
             except ValidationError as exc:
-                logger.warning("%s 视觉检测坐标无效：%s", self.drone_id, exc)
+                logger.warning("%s %s 坐标无效：%s", self.drone_id, packet_type, exc)
                 return
-            packet = {**packet, "pose": self._convert_point(pose, to_wire=False).model_dump(exclude_none=True)}
-        elif packet.get("type") == "camera_coverage":
+            packet = {**packet, **{
+                name: self._convert_point(pose, to_wire=False).model_dump(exclude_none=True)
+                for name, pose in poses.items()
+            }}
+        elif packet_type == "camera_coverage":
             try:
                 fields = {}
-                for name in ("footprint", "ground_points"):
+                for name, vertices in (("footprint", packet.get("footprint", [])),
+                                       ("ground_points", packet["ground_points"])):
                     points = [
                         self._convert_point(PointENU(x=x, y=y, z=0.0), to_wire=False)
-                        for x, y in packet[name]
+                        for x, y in vertices
                     ]
                     fields[name] = [[point.x, point.y] for point in points]
             except (KeyError, TypeError, ValueError) as exc:
@@ -283,7 +286,6 @@ class SimDroneAdapter(DronePlugin):
         self._latest = DroneState.model_validate({
             **state, **positions, "last_heartbeat_ts": now,
             "adapter_type": "sim_drone_adapter",
-            "capabilities": state.get("capabilities", list(L0_REQUIRED_SKILLS)),
         })
         if self._world_store is not None:
             await self._world_store.update_telemetry(self._latest, received_at=now)

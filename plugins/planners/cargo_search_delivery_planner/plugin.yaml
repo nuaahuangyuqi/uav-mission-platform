@@ -1,0 +1,9 @@
+id: cargo_search_delivery_planner
+name: 避障搜索与单架次投送规划器
+version: "1.0.0"
+category: planner
+entry_point: plugin:CargoSearchDeliveryPlanner
+supported_modes: [indoor, outdoor]
+supported_tasks: [cargo_search_delivery]
+author: UMP Team
+description: 多障碍场景下的协同视觉搜索与单架次切绳物资投送规划器。

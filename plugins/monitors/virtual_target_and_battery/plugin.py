@@ -3,14 +3,17 @@ from math import dist, floor, hypot
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from shapely.geometry import Polygon, box
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from shapely.geometry import JOIN_STYLE, LineString, Point, Polygon, box
+from shapely.ops import unary_union
 
 from ump.core.models import DiscoveredTarget, KBDelta, PointENU, SystemEvent, WorldKB
 from ump.interfaces import MonitorPlugin
 
 
 logger = logging.getLogger(__name__)
+DROP_ZONE_MERGE_RADIUS_M = 2.2
+OBSTACLE_TOLERANCE_M = 1e-3
 
 
 class VirtualTarget(BaseModel):
@@ -34,9 +37,16 @@ class VisionDetection(BaseModel):
 class CameraCoverage(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    footprint: list[tuple[float, float]] = Field(min_length=4, max_length=4)
+    footprint: list[tuple[float, float]] = Field(default_factory=list)
     ground_points: list[tuple[float, float]]
     cell_size_m: float = Field(gt=0)
+
+    @field_validator("footprint")
+    @classmethod
+    def validate_footprint(cls, points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        if 0 < len(points) < 3:
+            raise ValueError("相机视野为空或至少包含三个顶点")
+        return points
 
 
 class MonitorConfig(BaseModel):
@@ -49,7 +59,10 @@ class MonitorConfig(BaseModel):
     enable_rgbd: bool = Field(default=False, title="启用 RGB-D 目标发现")
     replan_on_vision: bool = Field(default=True, title="视觉发现后插入巡检")
     min_vision_confidence: float = Field(default=0.55, ge=0, le=1, title="最低视觉置信度")
-    vision_merge_radius: float = Field(default=0.75, gt=0, title="同一视觉目标合并半径（米）")
+    vision_merge_radius: float = Field(
+        default=0.75, gt=0, title="同一视觉目标合并半径（米）",
+        description="投送区至少按 2.2 米合并。其它类别使用填写的半径。",
+    )
     low_battery_pct: float = Field(default=20.0, ge=0, le=100, title="低电量阈值（%）")
     drone_ids: list[str] = Field(
         default_factory=list, title="监控无人机", description="填入无人机标识，例如 uav_1。留空时监控全部无人机。"
@@ -133,9 +146,13 @@ class VirtualTargetAndBattery(MonitorPlugin):
             logger.warning("%s 视觉检测包无效：%s", drone_id, exc)
             return None, []
         point = detection.pose
+        merge_radius = options.vision_merge_radius
+        if detection.label == "drop_zone":
+            # 视野边缘或遮挡会让质心落在靶心不同位置。1.4 米方形靶心的对角线约 1.98 米。
+            merge_radius = max(merge_radius, DROP_ZONE_MERGE_RADIUS_M)
         if detection.confidence < options.min_vision_confidence or any(
             target.label == detection.label and hypot(target.pose.x - point.x, target.pose.y - point.y)
-            <= options.vision_merge_radius for target in kb.targets.values()
+            <= merge_radius for target in kb.targets.values()
         ):
             return None, []
 
@@ -165,9 +182,12 @@ def _coverage_delta(drone_id: str, coverage: CameraCoverage, kb: WorldKB, airbor
         size = board.get("coverage_cell_size_m", coverage.cell_size_m)
         existing = {tuple(point) for point in board.get("covered_cells", [])}
         new = {
-            ((floor(x / size) + 0.5) * size, (floor(y / size) + 0.5) * size)
+            ((floor(x / size + 1e-6) + 0.5) * size, (floor(y / size + 1e-6) + 0.5) * size)
             for x, y in coverage.ground_points
         } - existing
+        obstacles = [(Polygon(item["polygon"]), item.get("height")) for item in board.get("map_obstacles", [])]
+        if new and obstacles:
+            new = _visible_cells(new, kb.drones[drone_id].pose, obstacles)
         if new:
             patch["covered_cells"] = [list(point) for point in sorted(existing | new)]
             patch["coverage_cell_size_m"] = size
@@ -177,18 +197,43 @@ def _coverage_delta(drone_id: str, coverage: CameraCoverage, kb: WorldKB, airbor
         previous = board.get("visual_coverage_ratio", {}) if same_areas else {}
         if not same_areas or areas and (new or not previous):
             cells = new if same_areas and previous else existing | new
-            patch["visual_coverage_ratio"] = _coverage_ratios(areas, cells, size, previous)
+            patch["visual_coverage_ratio"] = _coverage_ratios(areas, cells, size, previous, obstacles)
             patch["visual_coverage_area_revision"] = revision
     return KBDelta(blackboard_patch=patch) if patch else None
 
 
+def _visible_cells(
+    cells: set[tuple[float, float]], eye: PointENU, obstacles: list[tuple[Polygon, float | None]],
+) -> set[tuple[float, float]]:
+    visible = cells.copy()
+    for polygon, height in obstacles:
+        if eye.z > 0 and height is not None:
+            # 只检查降到墙顶以下的线段。视线可从矮障碍物上方越过。
+            start = max(0.0, 1.0 - (height + OBSTACLE_TOLERANCE_M) / eye.z)
+        else:
+            start = 0.0
+        blocker = polygon.buffer(OBSTACLE_TOLERANCE_M, join_style=JOIN_STYLE.mitre)
+        visible = {
+            (x, y) for x, y in visible
+            if not blocker.covers(Point(x, y)) and not blocker.intersects(LineString([
+                (eye.x + start * (x - eye.x), eye.y + start * (y - eye.y)), (x, y),
+            ]))
+        }
+    return visible
+
+
 def _coverage_ratios(
     areas: dict[str, list[list[float]]], cells: set[tuple[float, float]], size: float, previous: dict[str, float],
+    obstacles: list[tuple[Polygon, float | None]],
 ) -> dict[str, float]:
     ratios = {}
     half = size / 2
+    occupied = unary_union([polygon for polygon, _ in obstacles])
     for item_id, vertices in areas.items():
-        polygon = Polygon(vertices)
+        polygon = Polygon(vertices).difference(occupied)
+        if polygon.area <= 1e-6:
+            ratios[item_id] = 0.0
+            continue
         left, bottom, right, top = polygon.bounds
         area = sum(
             polygon.intersection(box(x - half, y - half, x + half, y + half)).area

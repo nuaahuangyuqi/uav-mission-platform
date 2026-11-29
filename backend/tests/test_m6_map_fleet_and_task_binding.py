@@ -42,7 +42,7 @@ def test_planner_task_binding(client: TestClient) -> None:
         return {entry["id"] for entry in response.json()["planner"]}
 
     search_planners = {"greedy_event_planner", "fov_obstacle_planner"}
-    assert planners({}) == search_planners | {"other_planner"}
+    assert planners({}) == search_planners | {"cargo_search_delivery_planner", "other_planner"}
     assert planners({"task_id": "search_and_inspect"}) == search_planners
     assert planners({"task_id": "another_task", "mode": "outdoor"}) == set()
     assert planners({"task_id": "another_task", "mode": "indoor"}) == {"other_planner"}
@@ -78,10 +78,13 @@ def test_geojson_map_and_external_mission(client: TestClient, live_sim: str) -> 
     assert [entry["map_id"] for entry in client.get("/api/maps").json()] == ["park"]
     assert client.post("/api/maps/park/activate").status_code == 200
     assert client.get("/api/maps/active").json() == park
+    with httpx.Client(base_url=live_sim, trust_env=False) as wire:
+        wire.post("/drones/m6-map/configure", json={"payloads": ["camera"]}).raise_for_status()
     connected = client.post("/api/drones/connect", json={
-        "base_url": live_sim, "drones": [{"drone_id": "m6-map", "payloads": ["camera"]}],
+        "drones": [{"drone_id": "m6-map", "config": {"base_url": live_sim}}],
     })
     assert connected.status_code == 200, connected.text
+    assert connected.json()[0]["payloads"] == ["camera"]
     body = mission("m6-map")
     body["task_config"] |= {"required_payloads": ["camera"], "min_target_confidence": 0.8}
     validated = client.post("/api/missions/validate", json=body).json()
@@ -107,12 +110,16 @@ def test_geojson_map_and_external_mission(client: TestClient, live_sim: str) -> 
     assert {(issue["code"], issue["location"]) for issue in blocked["issues"]} == {("INSIDE_NO_FLY_ZONE", "p1")}
 
 
-def test_configure_and_shrink_fleet(client: TestClient, live_sim: str) -> None:
+def test_discover_and_shrink_fleet(client: TestClient, live_sim: str) -> None:
     fleet = [{
         "drone_id": f"m6-{i}", "initial_pose": {"x": i, "y": -i, "z": 0, "yaw": i * 0.4},
         "payloads": payloads,
     } for i, payloads in enumerate([["camera"], ["thermal"], []], 1)]
-    result = client.post("/api/drones/connect", json={"drones": fleet, "base_url": live_sim})
+    with httpx.Client(base_url=live_sim, trust_env=False) as wire:
+        wire.post("/drones/configure", json={"drones": fleet}).raise_for_status()
+    result = client.post("/api/drones/connect", json={
+        "drones": [{"drone_id": spec["drone_id"], "config": {"base_url": live_sim}} for spec in fleet],
+    })
     assert result.status_code == 200, result.text
     states = result.json()
     for spec, state in zip(fleet, states, strict=True):
@@ -125,9 +132,9 @@ def test_configure_and_shrink_fleet(client: TestClient, live_sim: str) -> None:
     })
     assert result.status_code == 200 and result.json()[0]["pose"] == pytest.approx(fleet[1]["initial_pose"])
     assert [state["drone_id"] for state in client.get("/api/drones").json()] == ["m6-2", "m6-3"]
-    assert all("initial_pose" not in connection.config for connection in app.state.platform.connections.values())
 
     with httpx.Client(base_url=live_sim, trust_env=False) as wire:
+        assert "m6-1" in {state["drone_id"] for state in wire.get("/drones").raise_for_status().json()}
         started = wire.post("/drones/m6-2/skill/execute", json={
             "cmd_id": "before-configure", "skill_name": "HOVER", "params": {},
         })
@@ -154,13 +161,16 @@ def test_outdoor_alignment_preview_goto_and_rtl(
         "frame": {"mode": "outdoor", "geo_origin": {"lat": 23, "lon": 113},
                   "geofence_polygon": [[0,0],[12,0],[12,12],[0,12]]}
     }''')
+    with httpx.Client(base_url=live_sim, trust_env=False) as wire:
+        wire.post("/drones/m6-align/configure", json={
+            "initial_pose": {"x": 1, "y": 2, "z": 0, "yaw": 0.2},
+        }).raise_for_status()
     with TestClient(app) as client:
         assert client.get("/api/maps").json()[0]["map_id"] == "field"
         assert client.post("/api/drones/connect", json={
-            "base_url": live_sim,
             "drones": [{
-                "drone_id": "m6-align", "initial_pose": {"x": 1, "y": 2, "z": 0, "yaw": 0.2},
-                "config": {"wire_geo_origin": {"lat": 23, "lon": 113.00001}},
+                "drone_id": "m6-align",
+                "config": {"base_url": live_sim, "wire_geo_origin": {"lat": 23, "lon": 113.00001}},
             }],
         }).status_code == 200
         platform = app.state.platform

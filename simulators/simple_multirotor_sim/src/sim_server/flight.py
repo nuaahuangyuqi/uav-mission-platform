@@ -299,8 +299,10 @@ class Fleet:
         assert motion.duration is not None
         motion.elapsed += dt
         if motion.elapsed >= motion.duration:
+            pose = self._pose(drone)
             motion.command.result = {
-                "dropped": True, "payload_name": motion.payload_name, "drop_pose": self._pose(drone),
+                "dropped": True, "payload_name": motion.payload_name, "drop_pose": pose,
+                "landing_pose": {**pose, "z": 0.0},
             }
             self._stop(drone, "SUCCEEDED")
         else:

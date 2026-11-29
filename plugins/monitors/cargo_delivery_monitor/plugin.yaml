@@ -1,0 +1,9 @@
+id: "cargo_delivery_monitor"
+name: "投放区视觉与投送监控"
+version: "1.0.0"
+category: "monitor"
+entry_point: "plugin:CargoDeliveryMonitor"
+runtime: "in_process"
+supported_modes: ["indoor"]
+author: "UMP"
+description: "记录模拟投放区的视觉观测、货箱落地结果及机群低电告警"

@@ -97,8 +97,8 @@ class Simulation:
                     future.set_result(operation())
                 except (KeyError, ValueError) as exc:
                     future.set_exception(exc)
-        self.fleet.step()
         fleet = self.fleet
+        self._packets.extend((fleet.tick, packet) for packet in fleet.step())
         attached = {key: drone for key, drone in fleet.drones.items() if "rgbd_camera" in drone.payloads}
         images = {
             key: frame for key, frame in self._images.items()

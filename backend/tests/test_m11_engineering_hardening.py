@@ -24,13 +24,11 @@ DRONE_PLUGIN = """
 from pydantic import BaseModel, ConfigDict
 
 from test_scheduler import FakeDrone
-from ump.core.models import PointENU
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid")
     drone_id: str
     channel: int
-    initial_pose: PointENU | None = None
 
 class LocalDrone(FakeDrone):
     def __init__(self):
@@ -79,7 +77,6 @@ def add_local_drone(root: Path) -> None:
 def connect_local(client: TestClient) -> None:
     client.post("/api/drones/connect", json={"replace": True, "drones": [{
         "drone_id": "local", "plugin_id": "local_drone", "config": {"channel": 7},
-        "initial_pose": {"x": 1, "y": 1, "z": 0},
     }]}).raise_for_status()
 
 
@@ -125,7 +122,7 @@ def test_sqlite_restores_map_fleet_and_evicted_runs(monkeypatch: pytest.MonkeyPa
         assert active["frame"]["fleet_transform"] == active["frame"]["mocap_transform"] == transform
         assert {entry["map_id"] for entry in client.get("/api/maps").json()} == {"field", "static"}
         adapter = app.state.platform.drones["local"]
-        assert adapter.options.channel == 7 and adapter.options.initial_pose is None
+        assert adapter.options.channel == 7
         assert adapter.frame.fleet_transform.model_dump() == transform
         for run_id in ids:
             assert client.get(f"/api/missions/{run_id}").json() == history | {"run_id": run_id}

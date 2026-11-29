@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { Config, ConnectRequest, Drone, DroneConnectSpec, ExternalMap, FleetTransform, Frame, Issue, Plugin, PointENU, Validation, XY } from '../types';
+import type { Config, ConnectRequest, Drone, DroneConnectSpec, ExternalMap, FleetTransform, Frame, Issue, Plugin, Validation, XY } from '../types';
 import type { DrawTool } from '../map/types';
-import { locationLabel, splitTags } from '../utils/labels';
+import { locationLabel } from '../utils/labels';
 import AlignmentPreview, { transformOf } from './AlignmentPreview';
 import SchemaForm from './SchemaForm';
 
@@ -177,11 +177,10 @@ export function SiteDialog(p: SiteDialogProps) {
 }
 
 type ConnectionRow = {
-  key: string; id: string; pluginId: string; url: string; tags?: string; config: Config; initial?: PointENU; advanced?: boolean;
+  key: string; id: string; pluginId: string; config: Config; advanced?: boolean;
 };
 const newConnectionRow = (): ConnectionRow =>
-  ({ key: crypto.randomUUID(), id: '', pluginId: '', url: '', config: {} });
-const connectFields = new Set(['drone_id', 'base_url', 'payloads', 'initial_pose']);
+  ({ key: crypto.randomUUID(), id: '', pluginId: '', config: {} });
 
 export function ConnectionsDialog({ close, connect, refresh, busy, error, plugins, drones, running }: {
   close: () => void; connect: (body: ConnectRequest) => void; refresh: () => void; busy: boolean; error: string;
@@ -202,8 +201,7 @@ export function ConnectionsDialog({ close, connect, refresh, busy, error, plugin
     }
     setInputError('');
     const specs: DroneConnectSpec[] = rows.map((row, index) => ({
-      drone_id: ids[index], plugin_id: row.pluginId || undefined, base_url: row.url.trim() || undefined,
-      initial_pose: row.initial, payloads: row.tags === undefined ? undefined : splitTags(row.tags), config: row.config,
+      drone_id: ids[index], plugin_id: row.pluginId || undefined, config: row.config,
     }));
     connect({ drones: specs, replace });
   }
@@ -220,7 +218,6 @@ export function ConnectionsDialog({ close, connect, refresh, busy, error, plugin
           setInputError('');
           setRows(drones.map(drone => ({ ...newConnectionRow(), id: drone.drone_id,
             pluginId: plugins.some(plugin => plugin.id === drone.adapter_type) ? drone.adapter_type! : '',
-            tags: drone.payloads.join(', '),
           })));
         }}>载入当前机群</button>
         <label className="check"><input type="checkbox" checked={replace} onChange={event => setReplace(event.target.checked)} />替换当前机群</label>
@@ -228,7 +225,7 @@ export function ConnectionsDialog({ close, connect, refresh, busy, error, plugin
       {rows.map((row, index) => {
         const plugin = plugins.find(entry => entry.id === row.pluginId);
         const schema = plugin?.config_json_schema;
-        const extra = Object.fromEntries(Object.entries(schema?.properties ?? {}).filter(([name]) => !connectFields.has(name)));
+        const properties = Object.fromEntries(Object.entries(schema?.properties ?? {}).filter(([name]) => name !== 'drone_id'));
         return <section className="connection-row" key={row.key} aria-label={'无人机配置 ' + (index + 1)}>
           <div className="field-row">
             <label className="field">无人机 ID<input value={row.id} onChange={event => edit(row.key, { id: event.target.value })} /></label>
@@ -239,23 +236,10 @@ export function ConnectionsDialog({ close, connect, refresh, busy, error, plugin
             </select></label>
             <button className="danger-text" onClick={() => setRows(previous => previous.filter(entry => entry.key !== row.key))}>删除行</button>
           </div>
-          <div className="field-row">
-            <label className="field">服务地址<input type="url" value={row.url} placeholder="留空沿用现有设置"
-              onChange={event => edit(row.key, { url: event.target.value })} /></label>
-            <label className="field">载荷标签<input value={row.tags ?? ''} placeholder="多个用逗号分隔"
-              onChange={event => edit(row.key, { tags: event.target.value })} /></label>
-          </div>
-          <label className="check"><input type="checkbox" checked={!!row.initial} onChange={event =>
-            edit(row.key, { initial: event.target.checked ? { x: 0, y: 0, z: 0, yaw: 0 } : undefined })} />设置初位</label>
-          {row.initial && <div className="field-row four">
-            {(['x', 'y', 'z', 'yaw'] as const).map((axis, i) => <NumberField key={axis}
-              label={['东 (m)', '北 (m)', '高 (m)', '航向 (rad)'][i]} value={row.initial?.[axis] ?? 0}
-              onChange={value => edit(row.key, { initial: { ...row.initial!, [axis]: value } })} />)}
-          </div>}
-          {plugin && Object.keys(extra).length > 0 && <details onToggle={event => edit(row.key, { advanced: event.currentTarget.open })}>
+          {plugin && Object.keys(properties).length > 0 && <details onToggle={event => edit(row.key, { advanced: event.currentTarget.open })}>
             <summary>适配器配置</summary>
-            {row.advanced && <SchemaForm plugin={{ ...plugin, config_json_schema: { ...schema, properties: extra,
-              required: schema?.required?.filter((name: string) => !connectFields.has(name)) } }}
+            {row.advanced && <SchemaForm plugin={{ ...plugin, config_json_schema: { ...schema, properties,
+              required: schema?.required?.filter((name: string) => name !== 'drone_id') } }} populateDefaults={false}
               value={row.config} onChange={config => edit(row.key, { config })} idPrefix={'adapter-' + row.key} />}
           </details>}
         </section>;

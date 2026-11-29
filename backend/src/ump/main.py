@@ -94,7 +94,7 @@ class Platform:
             await run.scheduler.on_payload_packet(drone_id, packet)
 
     async def connect_drones(
-        self, drone_ids: list[str] | None = None, *, base_url: str | None = None,
+        self, drone_ids: list[str] | None = None, *,
         plugin_id: str | None = None, frame: FrameConfig | None = None,
         drones: list[plugins_api.DroneConnectSpec] | None = None, replace: bool = False,
     ) -> None:
@@ -108,7 +108,7 @@ class Platform:
         if not drones and not replace:
             raise ValueError("必须指定至少一架无人机")
 
-        default_url = base_url or os.getenv("UMP_SIM_BASE_URL", "http://127.0.0.1:9200")
+        default_url = os.getenv("UMP_SIM_BASE_URL", "http://127.0.0.1:9200")
         default_plugin = plugin_id or os.getenv("UMP_SIM_PLUGIN_ID", "sim_drone_adapter")
         requested: dict[str, DroneConnection] = {}
         for spec in drones:
@@ -120,14 +120,8 @@ class Platform:
             entry = self.registry.get(selected)
             if not isinstance(entry.plugin, DronePlugin):
                 raise ValueError(f"{selected} 不是无人机插件")
-            if spec.base_url is not None or base_url is not None or "base_url" in config:
-                config["base_url"] = spec.base_url or base_url or config.get("base_url") or default_url
-            elif "base_url" in entry.plugin.get_config_model().model_fields:
-                config["base_url"] = default_url
-            if spec.initial_pose is not None:
-                config["initial_pose"] = spec.initial_pose
-            if spec.payloads is not None:
-                config["payloads"] = spec.payloads
+            if "base_url" in entry.plugin.get_config_model().model_fields:
+                config.setdefault("base_url", default_url)
             requested[spec.drone_id] = DroneConnection(selected, config)
         connections = requested if replace else self.connections | requested
         frame_changed = frame is not None and frame != self.frame
@@ -258,7 +252,7 @@ class Platform:
                         force.add(drone_id)
                     else:
                         aligned.append(adapter)
-            # 先验证所有规格，再打开连接，避免无效的后续规格触发部分归位。
+            # 先验证所有规格，再在暂存区连接。整批成功后才切换平台机群。
             configurations = {}
             for drone_id, connection in connections.items():
                 if drone_id not in force:
@@ -277,7 +271,7 @@ class Platform:
             await self._disconnect(pending)
             for adapter in aligned:
                 await adapter.update_frame(previous_frame)
-            raise OSError(f"连接仿真机群失败：{exc!s}") from exc
+            raise OSError(f"连接机群失败：{exc!s}") from exc
         except (ValueError, KeyError, RuntimeError, asyncio.CancelledError):
             await self._disconnect(pending)
             for adapter in aligned:
@@ -295,12 +289,7 @@ class Platform:
             if drone_id in pending or adapter in aligned:
                 state = adapter.get_latest_state()
                 await world.update_telemetry(state, received_at=state.last_heartbeat_ts)
-        # 起飞点只在显式配置时下发，地图重对齐和隐式重连沿用仿真器中的 home。
-        self.connections = {
-            key: DroneConnection(connection.plugin_id, {
-                name: value for name, value in connection.config.items() if name != "initial_pose"
-            }) for key, connection in connections.items()
-        }
+        self.connections = connections
         self.world = world
         self._connected_frame = adapter_frame
 

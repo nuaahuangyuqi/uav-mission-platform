@@ -550,6 +550,7 @@ class PlanScheduler:
         }
         await self.world_store.apply_delta(KBDelta(blackboard_patch={
             "task_area_polygons": areas, "task_area_revision": uuid4().hex,
+            "map_obstacles": mission.custom_params.get("obstacles", []),
         }))
 
     async def _process_replans(

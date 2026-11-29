@@ -1,0 +1,8 @@
+id: cargo_search_delivery
+name: 搜索与物资投送
+version: "1.0.0"
+category: task
+entry_point: plugin:CargoSearchDeliveryTask
+supported_modes: [indoor, outdoor]
+author: UMP Team
+description: 多障碍区域视觉搜索隐藏投放区并执行单架次切绳物资投送。
