@@ -7,13 +7,14 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M16_COVERAGE_AND_OCCLUSION_FIX`（搜索覆盖网格渲染防闪烁/防破面 + 3D 视野遮挡闭环修复）
-* **当前子状态**：`PROMPT_ISSUED`（2026-11-30 已向用户下发 Codex 修复指令；前序 `M16_FLEET_DECOUPLING` Codex 已在 `HANDOFF.md` 标记 `DONE`，待本轮一并回归验收）
-* **本次重点待查验收项**：
-  1. **前端 Cesium 覆盖渲染防闪烁与防 Z-Fighting**：`CesiumMapEngine.syncCoverage` 弃用逐条 `entities.remove/add` 异步重建，改用同步单 `Primitive`（`asynchronous: false` + `depthMask: false`）原子替换；`scene.ts` 拉开地表各层高程并将 `coverage` 置于 `site-floor`/`grid`/`task` 之上；`addCameraFootprints` 放宽至 `polygon.length >= 3`；
-  2. **PyBullet 高密度采样与 3D 视野遮挡**：`camera.py` 加密深度采样（解决远端斑驳漏格）、收紧地面高度容差至 `[-0.10, 0.12]`（剔除墙根误判）、结合 `scene.obstacles` 执行障碍物内点剔除 + 3D 视线遮挡校验 + 遮挡裁剪后的真实可见视野多边形 `footprint`；
-  3. **后端/监控器兜底遮挡与净空覆盖率**：`scheduler.py` 将 `map_obstacles` 随任务区写入 `blackboard`；`virtual_target_and_battery/plugin.py` 放宽 `CameraCoverage.footprint` 至 `min_length=3`、对 `ground_points` 做障碍物内点与 3D 视线遮挡兜底过滤、保证 `covered_cells` 严格单调累加，并在 `_coverage_ratios` 中按扣除障碍物后的净空地面面积统计覆盖率；
-  4. **验收门禁**：PyBullet 专项测试、后端 M9/M15 及相关回归测试、`frontend` 构建（`npm run build`）全绿，六大红线零违规。
+* **当前所处阶段**：`M18_LOGGING_AND_DIAGNOSTICS`（四层轻量级统一日志与一键排障体系 + `SimDroneAdapter` 原始异常透传 + PyBullet `getContactPoints()` 空值崩溃修复）
+* **当前子状态**：`APPROVED`（2026-11-30 独立抽检全绿放行）
+* **验收证据**：
+  1. `pytest backend/tests/test_m18_logging_and_diagnostics.py backend/tests/test_launch_config.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`：`15 passed in 2.63s`；
+  2. `./scripts/launch.py --preset recon_delivery_6uav --dry-run` 通过（清晰输出 `experiments/logs/<YYYYMMDD_HHMMSS>/` 与 4 份日志文件）；
+  3. `python scripts/diagnose_run.py` 实跑通过，直接输出 5 段排障摘要；
+  4. Python AST 六大红线扫描：`REDLINE_VIOLATIONS: []`，无越界文件。
+* **后续待办/可选方向**：原生 GUI 实飞验证 6 机异构任务（启动 `./scripts/launch.py --preset recon_delivery_6uav`，在控制台导入仿真地图与 `recon_delivery_6uav_64x64.preset.json`），异常时直接跑 `./scripts/diagnose_run.py` 秒定位。
 
 ---
 
@@ -31,6 +32,9 @@
 * **M14（前端地面站工作流重构 + 标绘/防呆/预设收官）**：`APPROVED`（非模态 3 步任务编排抽屉 + 独立场地/对齐弹窗 + 发射确认卡、标绘撤点/快捷键/实时边长面积 + RJSF 嵌套坐标选点、空域编辑草稿态批量保存、预检点击定位 + `CRITICAL` 持久横幅 + 增强时间轴联动 + 本地任务预设导入导出）。
 * **M14_FIX1（流畅度/返航闪现修复 + 多任务切换 + 实时相机提速与 2D 航向箭头）**：`APPROVED`（2026-11-29 独立验收：`simulators` `6 passed` (2.98s)、前端构建 1.53s 绿灯、源码零红线违规；非运行态返航动态高频轮询、Cesium 自适应帧间隔 180–420ms 插值、覆盖缓存、PyBullet GUI 停地/RTL 暂停周期相机 + RTL 并行平移偏航 + 按需 ~8Hz 相机预览提速、完整任务插件目录切换、2D 航向三角箭头）。
 * **M15（40×40m 多障碍场景 + 吊挂切绳自由落体 + 自动搜索投送插件闭环）**：`APPROVED`（2026-11-29：`18 passed` (58.17s)、红线全绿；Codex 完成 PyBullet 场景/货箱绳索自由落体/RGB-D `drop_zone` 检测与基础监控，Antigravity 依用户授权补齐 `cargo_search_delivery`、`cargo_search_delivery_planner`、`replan_on_detection` 及单/双机预设并跑通端到端自动搜投验证）。
+* **M16（载荷与连接只读解耦 + 搜索覆盖防闪烁/防破面与 3D 视野遮挡修复）**：`APPROVED`（执行端启动装配载荷与 RJSF 连接表单、Cesium 同步单图元原子替换与地表分层拉开、PyBullet 高密度深度反投影 + 3D 视线遮挡裁剪与净空覆盖率统计）。
+* **M17（64×64m 17 障碍 6 机异构“侦察—查证—处置”跨机协同链 + 遮挡感知盲区补看）**：`APPROVED`（2026-11-30：`22 passed` (60.19s)、红线全绿；新增 `recon_delivery_64x64.json`、`recon_confirm_delivery`、`recon_confirm_delivery_planner`、`coverage_gap_monitor` 与 `recon_delivery_6uav` 启动预设）。
+* **M18（四层轻量级统一日志与一键排障体系 + 适配器异常透传 + PyBullet 碰撞空值修复）**：`APPROVED`（2026-11-30：`15 passed` (2.63s)、`launch.py --dry-run` 与 `diagnose_run.py` 通过、AST 红线零违规）。
 
 ---
 

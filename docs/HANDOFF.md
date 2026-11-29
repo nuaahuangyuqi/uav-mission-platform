@@ -24,6 +24,8 @@
 | M15 | 80×80 米飞行围栏、中央 40×40 米搜索区与模拟货箱投放 | `IN_PROGRESS` | — | 任务预设在搜索区外留有边缘转场空间。场景、观测监控与手动投放联调通过。视觉触发的自主投放任务与规划器未实现 |
 | M15 载荷与连接解耦 | 执行端启动配置、平台只读发现、连接 Schema 表单 | `DONE` | 2026-11-29 | 13 项仿真、64 项后端测试、前端构建及启动预览通过 |
 | 搜索覆盖与视野遮挡修复 | 覆盖图元同步替换、RGB-D 遮挡裁剪与净空覆盖率 | `DONE` | 2026-11-30 | 14 项 PyBullet、13 项 M9/M15 测试、前端构建及 Chrome 像素检查通过 |
+| M17 | 六机多障碍场景与视觉覆盖测绘 | `IN_PROGRESS` | — | 19 项仿真和 12 项后端测试通过，实测六机接入与四区预检 |
+| M18 | 四层日志、任务现场包与一键诊断 | `DONE` | 2026-11-30 | 15 项专项测试、启动预览及最新任务诊断通过 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -120,6 +122,14 @@
 | `frontend/src/map/scene.ts`、`engines/CesiumMapEngine.ts` | 维护覆盖网格顺序与高程。Cesium 使用单个同步 `Primitive`，Canvas 直接消费共享的形状顺序 |
 | `pybullet_sim/{__main__,camera,camera_visibility}.py` | 启动时将场景障碍交给相机。深度反投影后用棱柱几何过滤候选格和目标，裁剪可见视野后经原有 Wire 遥测发送 |
 | `core/scheduler.py`、`plugins/{drones/sim_drone_adapter,monitors/virtual_target_and_battery}/plugin.py` | 调度器发布任务地图障碍，适配器对齐 Wire 坐标，监控器按当前机位复核新格并经 `KBDelta` 累加，覆盖率以搜索净空面积计算 |
+| `pybullet_sim/{__main__,flight}.py`、`scripts/launch.py`、`launch.yaml` | 将预设的逐机 ENU 初位传给独立仿真器。仿真器共用机群配置的起飞点校验，将初位写入返航原点与遥测 |
+| `simulators/pybullet_multirotor_sim/scenes/survey_64x64.json`、`survey_6uav_64x64.preset.json` | 120×120 米围栏内布置 17 个障碍。控制台预设将中央 64×64 米分为四区，由四架相机机测绘，另两架留在地面 |
+| `simulators/pybullet_multirotor_sim/tests/test_survey_scene.py`、`backend/tests/test_m17_survey.py` | 分别校验初位与 GUI 按键逻辑、预设数据与四条测绘执行链 |
+| `scripts/launch.py` | 为每次启动分配会话目录，前台同步输出到终端、单服务日志和汇总日志，后台直写单服务日志 |
+| `backend/src/ump/core/{logging_setup,recorder,scheduler}.py`、`ump/{main,api/missions_api}.py` | 后端启动配置日志，任务 API 传入插件 ID，调度器把指令阶段、逻辑时间和运行日志交给记录器 |
+| `plugins/drones/sim_drone_adapter/plugin.py` | 沿用原 `cmd_id` 进行 HTTP 对账，保留原始 POST 异常和查询结果，记录取消、急停、断流及恢复 |
+| `pybullet_sim/{__main__,service,flight}.py`、`sim_server/{__main__,service}.py` | 各仿真进程独立配置日志。PyBullet 记录关键路由、物理调用耗时及异常堆栈，运动学仿真记录拒绝和步进故障 |
+| `scripts/diagnose_run.py` | 从实验目录读取结论、配置、事件及指令，用 `cmd_id` 在指定启动会话中定位仿真日志 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
@@ -301,6 +311,19 @@ npm run dev
 - 单独启动 PyBullet 可用 `python -m pybullet_sim --drones uav_1,uav_2 --drone-payloads '{"uav_1":["rgbd_camera","cargo_dropper"]}'`。用 `python scripts/launch.py --preset cargo_delivery --dry-run` 可预览逐机载荷、投送机及最终启动参数。
 - `SimDroneAdapter.connect(config, frame)` 先用 Wire `GET /drones` 检查机号，再等待 `WS /ws/telemetry` 的首帧。请求不存在的机号时，`POST /api/drones/connect` 返回 HTTP 422 和 `执行端未找到无人机 <机号>`。
 
+### M17 六机场景与测绘入口
+
+- 仓库根目录运行 `./scripts/launch.py --preset survey_6uav`，默认仿真器、后端、前端端口依次为 9200、8000、5173。已有机群档案时，可在控制台勾选「替换当前机群」后连接默认六机。
+- 在「场地与对齐」导入仿真地图，再在「任务编排」导入 `simulators/pybullet_multirotor_sim/scenes/survey_6uav_64x64.preset.json`。预设以 `search_and_inspect` 编译区域，以 `fov_obstacle_planner` 规划航线，通过 `virtual_target_and_battery` 累计覆盖格。
+- `Fleet(..., initial_positions=...)` 和 `python -m pybullet_sim --drones scout_1 --initial-positions '{"scout_1":[-20,-40,0]}'` 接收逐机的 `[x, y, z]`，单位为 ENU 米且 `z=0`。省略某架机的初位时，沿用原起飞点分配规则。GUI 的 `1`–`6` 按预设机群顺序跟随，`0` 切换全景。
+
+### M18 日志与排障入口
+
+- `./scripts/launch.py` 和 `./scripts/launch.py --bg` 都将服务日志写到 `experiments/logs/<YYYYMMDD_HHMMSS>/`，`latest` 指向最近启动。前台另写 `combined.log`，保留服务名前缀。`--dry-run` 可预览目录及文件名。
+- 后端进程用 `UMP_LOG_LEVEL` 调整控制台级别，仿真器用 `UMP_SIM_LOG_LEVEL`。默认 `INFO`，另支持 `DEBUG`、`WARNING`、`ERROR`。`httpx` 在后端使用 `DEBUG` 时放开，其余级别默认为 `WARNING`。
+- `ExperimentRecorder.runtime_log() -> Iterator[None]` 作为上下文管理器挂载并关闭文件处理器。`record_command(record: dict[str, Any]) -> None` 自动补齐 `ClockProvider.now()`。`PlanScheduler.run(..., *, run_id=None, planner_plugin_id=None, monitor_plugin_ids=None)` 接受可选的归档标签，原调用仍有效。
+- `./scripts/diagnose_run.py [实验目录或 run_id] [--session 启动会话目录]` 默认选 `experiments/` 的最新任务和 `experiments/logs/latest`。查历史故障时可用 `--session experiments/logs/<YYYYMMDD_HHMMSS>` 指定当时的会话。
+
 ## 4. 解耦与红线合规自检
 
 - [x] 红线 1：双向静态搜索零命中。测试从临时工作目录启动独立仿真进程，平台适配器只通过 HTTP 和 WebSocket 访问。
@@ -329,6 +352,8 @@ npm run dev
 - [x] M15 的 AST 静态检查中，双向跨层导入、内核和 API 导入具体插件、直接墙钟及常用 Pydantic v1 调用均零命中。`git status --porcelain -- backend/src/ump frontend` 为空。落地包和相机包在适配器边界转入任务 ENU，仿真器按控制 tick 推进，监控器以 `KBDelta` 更新快照，中文配置通过注册器生成 Pydantic v2 Schema。
 - [x] 载荷与连接解耦的 AST 扫描中，双向跨层导入、内核/API 具体插件导入、`time.time()` 及 `pydantic.v1` 导入均零命中。平台连接链路中 `/configure` 零命中。适配器在网络边界转换 Wire ENU 位姿，通过注入时钟标记遥测并交由 `WorldStore.update_telemetry()` 更新。连接参数由 Pydantic v2 配置模型生成 Schema，仅机号由前端通用区域填写。
 - [x] 搜索覆盖修复用 `rg` 扫描双向跨层导入（红线 1）、内核和 API 具体插件导入（红线 2）、直接墙钟及常用 Pydantic v1 写法，均零命中。视线、网格和区域相交使用米制 ENU，坐标对齐只在适配器边界完成（红线 3）。相机沿用控制 tick，调度器沿用注入时钟（红线 4）。监控读取快照，调度器串行处理相机包并经 `KBDelta` 原子更新（红线 5）。地图读取通用场景数据，配置表单仍由 `config_json_schema` 渲染（红线 6）。视野顶点数通过 Pydantic v2 `field_validator` 校验。
+- [x] M17 的启动配置经 CLI 传到独立仿真器，实测平台通过 HTTP 和 WebSocket 接入（红线 1）。测试通过清单查找现有插件（红线 2）。初位采用米制 ENU 和 Pydantic v2 `GroundPose` 校验（红线 3）。遥测继续按仿真 tick 推进（红线 4），覆盖格沿用快照和 `KBDelta` 合并（红线 5），预设通过现有 Schema 表单导入（红线 6）。变更的生产 Python 文件静态扫描跨层导入、直接墙钟及 Pydantic v1 API 均零命中。
+- [x] M18 的 AST 扫描覆盖两套仿真、后端和插件。双向跨层导入、内核和 API 的具体插件导入、直接 `time.time()` 和常用 Pydantic v1 写法均零命中（红线 1、2、4）。指令记录直接读取内核 ENU 参数（红线 3），知识库仍经 `WorldStore` 更新（红线 5）。前端 Schema 管线和依赖清单无差异（红线 6）。运行记录用注入时钟，运维日志用 `logging` 格式化时间，调用耗时用 `perf_counter()`。
 
 ## 5. 实跑测试与客观验收记录
 
@@ -446,8 +471,27 @@ npm run dev
 - 搜索覆盖修复在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest simulators/pybullet_multirotor_sim/tests/ -q`，`14 passed, 22 warnings in 3.68s`。覆盖墙内和墙后格排除、整幅遮挡空视野、开阔地连续采样。警告为 Gymnasium `float32` 精度提示，另有 pytest-asyncio 配置弃用提示。
 - 在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m9_fov_search_and_camera_ui.py backend/tests/test_m15_cargo_search_delivery.py -q`，`13 passed in 114.26s`。覆盖非四边形和空视野包、累计格与净空覆盖率、从墙两侧分别观测、调度器发布地图障碍及原有仿真流程。首轮 PyBullet 对完全被遮挡的射线返回空几何，导致射线坐标访问越界和 M9 仿真进程断连。跳过空几何后，单项仿真和两组回归均通过。
 - 在 `frontend/` 运行 `npm run build`，TypeScript 和 Vite 构建通过，Vite 用时 2.27 秒，保留既有主包大小提示。临时 Chrome 无头像素检查验证 Cesium 3D 同帧显示新增格且旧格颜色保持、实体墙挡住墙后格、Cesium 2D 显隐正常，以及 Canvas 覆盖面出现在任务填充上方。检查使用合成地图与覆盖包。早期脚本分别遇到 Vite 热重载和 Cesium 脚本尚未完成初始化，使用独立静态测试页并等待 Viewer 就绪后通过。
+- M17 运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest simulators/pybullet_multirotor_sim/tests/ -q`，最终为 `19 passed, 24 warnings in 3.86s`。包含物理步进后的六机初位、载荷与间距，以及模拟按键的 `1`–`6` 跟随和 `0` 全景。首轮 `1 failed, 18 passed`，原因是把物理步进后的位姿按浮点精确值比较。修正后精确核对返航点，并以 0.001 的绝对容差核对实测位姿。警告为 Gymnasium 浮点精度和 pytest-asyncio 配置提示。
+- M17 运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m17_survey.py backend/tests/test_m15_cargo_search_delivery.py backend/tests/test_launch_config.py -q`，`12 passed in 55.44s`。四个区域生成的四条执行链均通过校验，地面待命机无计划节点。
+- M17 运行 `./scripts/launch.py --preset survey_6uav --dry-run`，核对场景路径、机号、载荷、初位和后端接入变量。使用该命令生成的无头启动参数在临时端口启动独立进程，`GET /drones` 上报六架 `IDLE`，临时平台导入 17 个障碍，`POST /api/missions/validate` 接受四区预设。验证止于预检和执行图校验，未实飞全场，也未打开原生 GUI。
+- M17 指令故障复测运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_drone_adapter_compliance.py -q`，5× 运动学仿真得 `8 passed in 9.70s`。另以独立端口和内存数据库启动 `survey_6uav` 原生 GUI 测绘。95 次指令启动返回 HTTP 200，最慢 3.098 秒。约 250 秒时，`Fleet._update()` 将 `getContactPoints()` 返回的 `None` 当集合遍历，PyBullet 进程退出。随后状态 GET 报 `ReadError`、`ConnectError`，六架机被标为离线，任务中止。日志见 `/tmp/ump-survey-debug.W5v1yT/sim-gui.log`。上次「启动状态未知」后仿真进程仍在线，本次未复现相同报错。测绘复测止于中止状态。
+- `recon_delivery_6uav` 运行排查（2026-11-30）：02:11 的实验 `20261130_021115_1e7c119f7df74ed5a1fd11d80ea5d9cd` 实际使用 `cargo_search_delivery` 和 `CargoSearchDeliveryPlanner`。初始图已通过校验，六架机各出现一次「启动状态未知」，首个是 `scout_1` 的 `GOTO`（`_000041`），最终 13 个节点成功、6 个失败、23 个依赖节点跳过。故障后在同一仿真进程上查询六条指令均为 HTTP 404，六条早先指令仍为 HTTP 200。02:09 的运行记录为操作员急停。
+- 本次使用 `scripts/launch.py --config /tmp/ump-recon-debug.svnQI8/launch.yaml --preset recon_delivery_6uav --headless --only simulator,backend` 在临时端口与内存数据库启动。六架机接入，导入 17 个障碍后异构任务预检通过。通过真实适配器并发发送 6 条 `TAKEOFF` 和 48 条短 `HOVER`，54 条启动均为 HTTP 200 且全部执行成功。日志见 `/tmp/ump-recon-debug.svnQI8/stack.log`。原 GUI 进程另作 256 次只读 HTTP 查询，均为 200，最慢 0.204 秒。
+- 用 `httpx.MockTransport` 注入启动 POST 读超时，后续 GET 分别返回 404、读超时、有记录，依次得到「启动状态未知」「启动状态未知」「成功」。原运行日志只保留外层 `OSError` 文案，首个 HTTP 传输异常的具体类型仍缺失。无头复测覆盖基础指令和任务预检，未复现原 GUI 任务的偶发错误。
+- M18 在仓库根执行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m18_logging_and_diagnostics.py backend/tests/test_launch_config.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`，`15 passed, 18 warnings in 5.04s`。覆盖运行日志卸载和关闭、逻辑时间指令记录、`ReadTimeout` 与对账 404 保留、诊断关联、最近 10 次保留、前台 stdout/stderr 和末尾无换行输出，以及 PyBullet 接触查询返回 `None` 后继续步进。警告为 Gymnasium 的 `float32` 边界精度提示。
+- `./scripts/launch.py --preset recon_delivery_6uav --dry-run` 退出码 0，显示会话目录规则、保留数量和日志文件。`/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python scripts/diagnose_run.py` 退出码 0，实读当时最新的实验和 `latest` 会话，按未收终态的 `cmd_id` 命中真实仿真日志。读取时任务尚未生成 `metrics.json`，诊断以配置、事件、指令及日志展示。本轮未另外执行整场 GUI 飞行验收。
+
+- 2026-11-30 02:33 六机 GUI 运行 `99c14dbaac2e44e29f8a6cba3dcbdfa3`。用 `ump` 运行 `python scripts/diagnose_run.py` 并与 `experiments/logs/20261130_023310/` 及本次任务原始日志交叉核对。02:34:47–48 的 `_000028` 至 `_000032` 五条 `GOTO` 均在 `connect_tcp` 超时，首条对账同样超时，其余四条返回 404。仿真日志随后记录 `_000033` 至 `_000036` 启动成功。`_000027` 的平台 POST 耗时 5.32 秒，对应仿真接口内耗时 40.9 毫秒。连接延迟发生在哪一侧仍需分段测量。
+- 同次运行 02:35:54.610，`Fleet.step()` 调用 `BaseAviary.step()` 时，PyBullet 读取机体位姿报 `GetBasePositionAndOrientation failed`，进程退出并断开六路遥测。后端清理会调用 `scheduler.stop("HOVER")`，与人工急停共用事件和文案。本次收尾记录为 `ABORTED / 操作员急停`，六条急停请求均因连接失败而无执行端确认。本次为日志排查，未重跑任务。
 
 ## 6. 实现决策说明与下一阶段衔接提示
+
+- 六机 GUI 故障后续修复建议：先以同配置做 DIRECT／GUI 对照。用 `./scripts/launch.py --preset recon_delivery_6uav --headless --dry-run` 核对无头入口，预览退出码为 0。位姿读取故障应在物理步进边界记录 client、机号与 body ID，并区分正常关闭和异常中止。下发超时先记录两端事件循环延迟和 HTTP 分段耗时，同连接只发送更新的相机覆盖包；短时建连失败可用原 `cmd_id` 限次重试。后端退出触发的 HOVER 应记录独立来源及确认结果。以上为待验证的修复方案。
+
+- M18 的启动目录由本地时间命名，同秒并发启动时等到下一秒分配。保留数量在 `scripts/launch.py` 的 `SESSION_RETENTION` 调整，`latest` 以相对软链接原子替换。
+- `runtime.log` 记录 `INFO` 及以上。根 logger 的文件处理器按任务上下文排除其他运行及超时后迟归的规划线程，平台后台遥测等进程日志在任务期间也会进入该文件。任务结束即移除并关闭处理器。
+- `commands.jsonl` 的 `dispatch` 是调度器提交指令，`cancel` 是刹停反馈或急停请求，`preempted` 是调度器或执行端标记的抢占终态。急停请求的 `status` 标有 `REQUESTED`，可用相同 `cmd_id` 在适配器及仿真日志对照回执。诊断把缺终态的指令也列出，以便查看运行中或中途退出的任务。
+- PyBullet 的慢调用阈值在 `pybullet_sim/service.py` 的 `SLOW_CALL_SECONDS`，默认 0.5 秒。路由日志中的 `latency_ms` 从请求入队量到 HTTP 协程收到结果，包含物理线程排队和执行时间。接触查询返回 `None` 时统一视为无接触。
 
 - 节点状态改变、复合技能微步完成、运行期任务项更新和补丁提交会推进图版本。算法线程使用各自的快照，主循环继续推进。补丁过期最多重算两次。默认 5 秒预算可通过 `algorithm_timeout` 调整，使用事件循环的真实耗时。Python 工作线程超时后的迟到结果会丢弃。
 - 重规划先验证候选图，再等待适配器确认刹停，随后回写进度、撤销旧指令归属、提交补丁。调度器在接管后的实际下发点按最新状态再编译、校验微步。技能插件负责根据 `resume_from` 跳过已完成步数，调度器用偏移恢复累计进度，并把 `completed_waypoints` 恢复成历史 GOTO 记录。
@@ -521,3 +565,8 @@ npm run dev
 - 覆盖层高程在 `scene.ts` 的 `ground` 调整。Cesium 先加入同步图元、同帧移除旧图元。实体障碍物以不透明材质写入深度，覆盖层只读深度。Canvas 按共享形状顺序绘制。
 - 相机在 `camera.py` 以 2 像素步长反投影、筛选 −0.10～0.12 m 高度内及水平 30 m 内的地面点。`camera_visibility.py` 的 `FOOTPRINT_RAYS` 默认 33，使用障碍物投影裁剪射线及射线间的边界。Wire 每帧只能表示一个无洞外环，有多个可见连通片时上报面积最大的一片。覆盖格独立从可见深度采样。
 - 平台按数据包到达时的无人机位姿检查新格，缺省高度的地图障碍按全高遮挡处理。覆盖格沿用当前任务的固定网格，已记录的格保留。覆盖率按区域修订增量累计，修订变化时用累计格重新计算。净空面积不超过 `1e-6` m² 时返回 0。
+- M17 的阵容、载荷和停机坪在 `launch.yaml` 的 `survey_6uav` 下调整，围栏与障碍在场景 JSON 调整，四个区域与测绘高度在任务预设调整。初位校验复用 `Fleet.configure_fleet()` 的边界和机身间距判据。预设机号顺序与区域顺序对应，现有规划器按相机载荷筛选并逐区分配。
+- **M17 异构“侦察—查证—处置”跨机协同链与遮挡感知盲区补看补全（2026-11-30）**：
+  - 新增 120×120m 围栏 / 64×64m 17 障碍 + 2 遮挡隐蔽投放区（`nw_courtyard_pad`、`ne_shadow_pad`）场景 `simulators/pybullet_multirotor_sim/scenes/recon_delivery_64x64.json`、前端一键任务预设 `recon_delivery_6uav_64x64.preset.json`，并在 `launch.yaml` 新增且默认启用 `recon_delivery_6uav`（4 搜索机 `scout_1..4` 挂 `rgbd_camera` + 2 投送机 `carrier_1..2` 挂 `cargo_dropper`，保留原有 `GuiControls` `1`–`6` 切机与 `0` 全景逻辑）。
+  - 新增纯自包含插件：`plugins/tasks/recon_confirm_delivery/`（按异构角色拆分 `area` 与机群技能校验）、`plugins/planners/recon_confirm_delivery_planner/`（`partition.py` 净空面积加权二分 + 匈牙利最优指派；`visibility.py` 3D LOS 预规划/运行期盲区检测与 Next-Best-View 调姿补看求解；`plugin.py` 跨机 `confirm → DROP_PAYLOAD` `depends_on` DAG、A* 最小航程防冲突投送指派与离线跨机依赖修复）、`plugins/monitors/coverage_gap_monitor/`（边沿触发 `OPERATOR_INJECT(kind="coverage_gap")` 闭环补看监控）。
+  - 实跑验证：`pytest simulators/pybullet_multirotor_sim/tests/test_recon_delivery_scene.py simulators/pybullet_multirotor_sim/tests/test_survey_scene.py backend/tests/test_m17_recon_confirm_delivery.py backend/tests/test_m17_survey.py backend/tests/test_launch_config.py backend/tests/test_m15_cargo_search_delivery.py -k "not autonomous" -q` 得 `22 passed in 60.19s`；`./scripts/launch.py --preset recon_delivery_6uav --dry-run` 通过；AST 六大红线扫描 `REDLINE_VIOLATIONS: []`；`backend/src/ump/` 与 `frontend/` 零改动。

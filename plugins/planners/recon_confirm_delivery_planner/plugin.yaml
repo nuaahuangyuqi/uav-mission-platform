@@ -1,0 +1,9 @@
+id: recon_confirm_delivery_planner
+name: 异构侦察查证与遮挡感知补看规划器
+version: "1.0.0"
+category: planner
+entry_point: plugin:ReconConfirmDeliveryPlanner
+supported_modes: [indoor, outdoor]
+supported_tasks: [recon_confirm_delivery]
+author: UMP Team
+description: 面向异构编队的净空均衡分区、3D 遮挡感知盲区调姿补看、跨机先序查证与防冲突物资投送规划器。

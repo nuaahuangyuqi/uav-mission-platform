@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from ump.api import events_api, missions_api, plugins_api, ws_stream
 from ump.core.clock import ClockProvider, MonotonicClock, SimClock
 from ump.core.event_bus import EventBus
+from ump.core.logging_setup import configure_logging
 from ump.core.models import ExternalMap, FleetTransform, FrameConfig, WorldKB, parse_external_map
 from ump.core.recorder import ExperimentRecorder
 from ump.core.registry import PluginRegistry
@@ -333,6 +334,7 @@ class Platform:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_logging()
     platform = Platform()
     app.state.platform = platform
     try:

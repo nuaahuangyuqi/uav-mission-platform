@@ -1,5 +1,7 @@
 import argparse
 import json
+import logging
+import os
 import signal
 from math import isfinite
 from pathlib import Path
@@ -17,11 +19,14 @@ from .gui import GuiControls
 from .scene import Scene, load_scene
 from .service import DEFAULT_PREVIEW_HZ, Simulation, create_app
 
+logger = logging.getLogger(__package__)
+
 
 def run(
     scene: Scene, ids: list[str], *, host: str, port: int, gui: bool, gui_shadows: bool,
     drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float, preview_hz: float,
     drone_payloads: dict[str, list[str]] | None = None,
+    initial_positions: dict[str, list[float]] | None = None,
 ) -> None:
     stopped = Event()
 
@@ -32,13 +37,16 @@ def run(
         signal.signal(sig, stop)
 
     # Cocoa 窗口、物理与相机都由主线程拥有，HTTP 守护线程通过请求队列交接。
-    fleet = Fleet(scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows, drone_payloads=drone_payloads)
+    fleet = Fleet(
+        scene, ids, model=drone_model, gui=gui, gui_shadows=gui_shadows,
+        drone_payloads=drone_payloads, initial_positions=initial_positions,
+    )
     try:
         camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui, obstacles=scene.obstacles)
         simulation = Simulation(fleet, camera, camera_hz=camera_hz, preview_hz=preview_hz)
         controls = GuiControls() if gui else None
         app = create_app(simulation, scene.export_map())
-        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=2))
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=2, access_log=False))
         thread = Thread(target=server.run, daemon=True, name="pybullet-http")
         thread.start()
         try:
@@ -52,6 +60,9 @@ def run(
                     controls.step(fleet)
                 # 每次从本次开始时间配速，慢帧之后不追赶；协议时钟只数控制 tick。
                 stopped.wait(max(0.0, DT - (perf_counter() - started)))
+        except Exception:
+            logger.error("物理主循环异常 sim_time=%.3f", fleet.sim_time, exc_info=True)
+            raise
         finally:
             server.should_exit = True
             thread.join(timeout=3)
@@ -68,6 +79,7 @@ def main() -> None:
     parser.add_argument("--gui", action="store_true")
     parser.add_argument("--gui-shadows", action="store_true", help="在 GUI 中启用实时阴影")
     parser.add_argument("--drones", default="uav_1,uav_2")
+    parser.add_argument("--initial-positions", help='无人机 ID 到 ENU 初位的 JSON 对象，如 {"uav_2":[2,0,0]}')
     parser.add_argument("--drone-payloads", default="{}", help="无人机 ID 到载荷列表的 JSON 对象")
     parser.add_argument("--drone-model", choices=("cf2x", "cf2p"), default="cf2x")
     parser.add_argument("--scene", type=Path)
@@ -90,20 +102,30 @@ def main() -> None:
         parser.error("--camera-hz 须为有限正数")
     if not isfinite(args.preview_hz) or args.preview_hz <= 0:
         parser.error("--preview-hz 须为有限正数")
+    level = logging.getLevelNamesMapping().get(os.getenv("UMP_SIM_LOG_LEVEL", "INFO").strip().upper(), logging.INFO)
+    logging.basicConfig(
+        level=level, format="%(asctime)s.%(msecs)03d | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     try:
         drone_payloads = parse_drone_payloads(ids, json.loads(args.drone_payloads))
+        initial_positions = json.loads(args.initial_positions) if args.initial_positions is not None else {}
+        if not isinstance(initial_positions, dict):
+            raise ValueError("--initial-positions 须为 JSON 对象")
         scene = load_scene(args.scene)
         if args.export_map is not None:
             args.export_map.write_text(json.dumps(scene.export_map(), ensure_ascii=False, indent=2) + "\n",
                                        encoding="utf-8")
             return
+        logger.info("启动 PyBullet host=%s port=%s gui=%s drone_ids=%s", args.host, args.port, args.gui, ids)
         run(
             scene, ids, host=args.host, port=args.port, gui=args.gui, gui_shadows=args.gui_shadows,
             drone_model=DroneModel(args.drone_model), pitch=args.camera_pitch_deg,
             camera_width=args.camera_width, camera_height=args.camera_height, camera_hz=camera_hz,
-            preview_hz=args.preview_hz, drone_payloads=drone_payloads,
+            preview_hz=args.preview_hz, drone_payloads=drone_payloads, initial_positions=initial_positions,
         )
     except (ValueError, OSError) as exc:
+        logger.error("PyBullet 启动或运行失败", exc_info=True)
         parser.error(str(exc))
 
 

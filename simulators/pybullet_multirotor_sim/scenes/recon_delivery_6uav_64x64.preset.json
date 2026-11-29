@@ -1,0 +1,48 @@
+{
+  "name": "64×64 米 6 机异构侦察查证与物资投送",
+  "setup": {
+    "drone_ids": ["scout_1", "scout_2", "scout_3", "scout_4", "carrier_1", "carrier_2"],
+    "task_plugin_id": "recon_confirm_delivery",
+    "task_config": {
+      "search_polygon": [[-32, -32], [32, -32], [32, 32], [-32, 32]],
+      "search_altitude": 4.0,
+      "confirm_altitude": 3.2,
+      "drop_altitude": 2.5,
+      "target_label": "drop_zone",
+      "min_target_confidence": 0.55,
+      "target_coverage_ratio": 0.94,
+      "max_relook_rounds": 2
+    },
+    "planner_plugin_id": "recon_confirm_delivery_planner",
+    "planner_config": {
+      "takeoff_altitude": 4.0,
+      "speed": 4.5,
+      "confirm_hover_sec": 1.0,
+      "drop_hover_sec": 0.8,
+      "relook_hover_sec": 0.8,
+      "overlap_ratio": 0.2,
+      "obstacle_clearance_m": 0.8,
+      "min_recovery_battery_pct": 25.0
+    },
+    "monitors": [
+      {
+        "plugin_id": "cargo_delivery_monitor",
+        "config": {
+          "target_label": "drop_zone",
+          "min_vision_confidence": 0.55,
+          "vision_merge_radius": 2.2,
+          "replan_on_detection": true,
+          "low_battery_pct": 20.0
+        }
+      },
+      {
+        "plugin_id": "coverage_gap_monitor",
+        "config": {
+          "coverage_gap_threshold": 0.94,
+          "max_coverage_gap_rounds": 2
+        }
+      }
+    ],
+    "items": []
+  }
+}

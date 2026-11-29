@@ -68,6 +68,7 @@ class CompiledMission:
     config: BaseModel
     monitors: tuple[tuple[MonitorPlugin, BaseModel], ...]
     task_plugin: TaskPlugin
+    monitor_plugin_ids: tuple[str, ...]
 
 
 def _compile(request: Request, body: MissionRequest) -> tuple[Precheck, CompiledMission | None]:
@@ -128,7 +129,9 @@ def _compile(request: Request, body: MissionRequest) -> tuple[Precheck, Compiled
         result.add("INVALID_MISSION", "task", str(exc))
         return result, None
     result.mission = mission
-    return result, CompiledMission(mission, planner, planner_config, tuple(monitors), task)
+    return result, CompiledMission(
+        mission, planner, planner_config, tuple(monitors), task, tuple(entry.plugin_id for entry in body.monitors),
+    )
 
 
 async def _precheck(request: Request, body: MissionRequest) -> tuple[Precheck, CompiledMission | None]:
@@ -161,7 +164,6 @@ async def _precheck(request: Request, body: MissionRequest) -> tuple[Precheck, C
         payloads = frozenset(
             payload for drone_id in compiled.mission.assigned_drone_ids for payload in world.drones[drone_id].payloads
         )
-        defaults = []
         for entry in platform.registry.by_category("monitor"):
             manifest, plugin = entry.manifest, entry.plugin
             if (manifest.id in selected or not isinstance(plugin, MonitorPlugin)
@@ -169,8 +171,8 @@ async def _precheck(request: Request, body: MissionRequest) -> tuple[Precheck, C
                 continue
             options = plugin.default_payload_config(payloads)
             if options is not None:
-                defaults.append((plugin, options))
-        compiled.monitors += tuple(defaults)
+                compiled.monitors += ((plugin, options),)
+                compiled.monitor_plugin_ids += (manifest.id,)
     return result, compiled
 
 
@@ -209,7 +211,10 @@ async def start_mission(request: Request, body: MissionRequest) -> dict[str, str
         )
         started_at = platform.clock.now()
         task = asyncio.create_task(
-            scheduler.run(compiled.mission, compiled.planner, compiled.config, run_id=run_id),
+            scheduler.run(
+                compiled.mission, compiled.planner, compiled.config, run_id=run_id,
+                planner_plugin_id=body.planner_plugin_id, monitor_plugin_ids=compiled.monitor_plugin_ids,
+            ),
             name=f"mission-{run_id}",
         )
         platform.runs[run_id] = MissionRun(scheduler, compiled.mission, task, started_at)

@@ -1,5 +1,9 @@
 import csv
 import json
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from itertools import combinations
 from math import dist
@@ -10,11 +14,15 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from .clock import ClockProvider
+from .logging_setup import LOG_DATE_FORMAT, LOG_FORMAT
 from .models import GraphPatch, PlanGraph, SystemEvent, WorldKB
 from .validator import ValidationResult
 
 PlanStage = Literal["plan", "replan"]
 PlanOutcome = Literal["APPLIED", "NO_OP", "STALE_RETRY", "REJECTED", "FAILED"]
+_runtime_run: ContextVar[object | None] = ContextVar("runtime_run", default=None)
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 
 class ExperimentRecorder:
@@ -34,6 +42,7 @@ class ExperimentRecorder:
             json.dump(payload, file, ensure_ascii=False, indent=2, default=_encode_model)
         (directory / "events.jsonl").touch()
         (directory / "plans.jsonl").touch()
+        (directory / "commands.jsonl").touch()
         with (directory / "trajectories.csv").open("w", encoding="utf-8", newline="") as file:
             csv.writer(file).writerow(("timestamp", "drone_id", "x", "y", "z", "yaw", "battery_pct", "status"))
         self.directory = directory
@@ -49,6 +58,37 @@ class ExperimentRecorder:
         self._solve_times: list[float] = []
         self._replans = self._applied = self._rejected = 0
         return directory
+
+    @contextmanager
+    def runtime_log(self) -> Iterator[None]:
+        if self.directory is None:
+            raise RuntimeError("记录实验前须调用 start()")
+        root = logging.getLogger()
+        handler = logging.FileHandler(self.directory / "runtime.log", mode="w", encoding="utf-8")
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+        run = object()
+        # 排除其他任务及超时后仍在收尾的规划线程，同时保留后台遥测等进程日志。
+        handler.addFilter(lambda record: _runtime_run.get() in (None, run))
+        token = _runtime_run.set(run)
+        root.addHandler(handler)
+        try:
+            logger.info("任务开始 run_id=%s", self._run_id)
+            yield
+        except Exception:
+            logger.exception("任务 %s 调度异常", self._run_id)
+            raise
+        finally:
+            root.removeHandler(handler)
+            handler.close()
+            _runtime_run.reset(token)
+
+    def record_command(self, record: dict[str, Any]) -> None:
+        if self.directory is None:
+            raise RuntimeError("记录实验前须调用 start()")
+        payload = {**record, "timestamp": self._clock.now()}
+        with (self.directory / "commands.jsonl").open("a", encoding="utf-8") as file:
+            file.write(json.dumps(payload, ensure_ascii=False, default=_encode_model) + "\n")
 
     def record_event(self, event: SystemEvent) -> None:
         if self.directory is None:
@@ -148,6 +188,7 @@ class ExperimentRecorder:
         }
         with (self.directory / "metrics.json").open("w", encoding="utf-8") as file:
             json.dump(metrics, file, ensure_ascii=False, indent=2)
+        logger.info("任务结束 run_id=%s state=%s reason=%s", self._run_id, final_state, failure_reason)
 
 
 def _encode_model(value: Any) -> Any:

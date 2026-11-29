@@ -59,7 +59,9 @@ simulator:
     #   search                - 默认搜索场景（48×48m 室内实验场，3 障碍 + 3 红球目标）
     #   cargo_delivery        - 物资投送场景（80×80m 围栏 / 40×40m 9 障碍 + 2 投放区，双机）
     #   cargo_delivery_single - 物资投送场景（同上，单机 uav_1）
-    preset: cargo_delivery
+    #   survey_6uav           - 120×120m 围栏 / 中央 64×64m 视觉覆盖场景（六机）
+    #   recon_delivery_6uav   - 120×120m 围栏 / 64×64m 17 障碍异构侦察查证与物资投送（4 搜索 + 2 投送）
+    preset: recon_delivery_6uav
 
     # 通用默认参数（均可在下方具体 preset 中按场景单独覆盖）
     gui: true                        # true 开启原生 3D GUI 窗口，false 为无头模式
@@ -95,6 +97,42 @@ simulator:
         drones: [uav_1]
         drone_payloads:
           uav_1: [rgbd_camera, cargo_dropper]
+      survey_6uav:
+        description: 64×64m 多障碍视觉覆盖测绘，四机测绘、两机地面待命
+        scene: simulators/pybullet_multirotor_sim/scenes/survey_64x64.json
+        drones: [scout_1, scout_2, scout_3, scout_4, standby_1, standby_2]
+        drone_payloads:
+          scout_1: [rgbd_camera]
+          scout_2: [rgbd_camera]
+          scout_3: [rgbd_camera]
+          scout_4: [rgbd_camera]
+          standby_1: [rgbd_camera]
+          standby_2: [rgbd_camera]
+        initial_positions:
+          scout_1: [-20, -40, 0]
+          scout_2: [20, -40, 0]
+          scout_3: [-40, 20, 0]
+          scout_4: [40, 20, 0]
+          standby_1: [-4, -40, 0]
+          standby_2: [4, -40, 0]
+      recon_delivery_6uav:
+        description: 64×64m 17 障碍异构侦察—查证—投送协同场景（4 搜索机 + 2 投送机）
+        scene: simulators/pybullet_multirotor_sim/scenes/recon_delivery_64x64.json
+        drones: [scout_1, scout_2, scout_3, scout_4, carrier_1, carrier_2]
+        drone_payloads:
+          scout_1: [rgbd_camera]
+          scout_2: [rgbd_camera]
+          scout_3: [rgbd_camera]
+          scout_4: [rgbd_camera]
+          carrier_1: [cargo_dropper]
+          carrier_2: [cargo_dropper]
+        initial_positions:
+          scout_1: [-20, -40, 0]
+          scout_2: [20, -40, 0]
+          scout_3: [-40, 20, 0]
+          scout_4: [40, 20, 0]
+          carrier_1: [-4, -40, 0]
+          carrier_2: [4, -40, 0]
 
 # ------------------------------------------------------------
 # 3. 后端服务配置（FastAPI / Uvicorn）

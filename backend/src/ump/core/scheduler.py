@@ -2,9 +2,11 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
+from time import perf_counter
 from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
@@ -34,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 def _elapsed_ms(started: float) -> float:
-    return (asyncio.get_running_loop().time() - started) * 1000
+    return (perf_counter() - started) * 1000
 
 
 @dataclass
@@ -47,6 +49,8 @@ class _Execution:
     completed_commands: list[dict[str, Any]]
     total_steps: int
     cmd_id: str | None = None
+    current_step: dict[str, Any] | None = None
+    command_started: float = 0.0
     task: asyncio.Task[None] | None = None
     braking: bool = False
     progress: float = 0.0
@@ -110,7 +114,8 @@ class PlanScheduler:
         return self._graph.version if self._graph is not None else None
 
     async def run(
-        self, mission: MissionIR, planner: PlannerPlugin, config: BaseModel, *, run_id: str | None = None
+        self, mission: MissionIR, planner: PlannerPlugin, config: BaseModel, *, run_id: str | None = None,
+        planner_plugin_id: str | None = None, monitor_plugin_ids: tuple[str, ...] | None = None,
     ) -> SchedulerState:
         if self.state != "IDLE":
             raise RuntimeError("PlanScheduler 每个实例只运行一次任务")
@@ -120,14 +125,24 @@ class PlanScheduler:
         config = config.model_copy(deep=True)
         replans: asyncio.Queue[SystemEvent] = asyncio.Queue()
         recording = False
-        with self.event_bus.subscribe() as events:
+        with self.event_bus.subscribe() as events, ExitStack() as runtime:
             try:
+                monitor_ids = (
+                    tuple(type(plugin).__name__ for plugin, _ in self.monitors)
+                    if monitor_plugin_ids is None else monitor_plugin_ids
+                )
                 self.recorder.start(run_id, {
                     "mission": mission, "planner": type(planner).__name__, "planner_config": config,
-                    "monitors": [{"plugin": type(plugin).__name__, "config": options} for plugin, options in self.monitors],
+                    "planner_plugin_id": planner_plugin_id, "task_plugin_id": mission.task_plugin_id,
+                    "drone_ids": mission.assigned_drone_ids,
+                    "monitors": [
+                        {"plugin": type(plugin).__name__, "plugin_id": plugin_id, "config": options}
+                        for (plugin, options), plugin_id in zip(self.monitors, monitor_ids, strict=True)
+                    ],
                     "algorithm_timeout": self._algorithm_budget(), "replan_failure_policy": self.replan_failure_policy,
                 })
                 recording = True
+                runtime.enter_context(self.recorder.runtime_log())
                 await self.world_store.begin_run()
                 world = await self.world_store.snapshot()
                 for drone_id in mission.assigned_drone_ids:
@@ -155,7 +170,7 @@ class PlanScheduler:
                 async with asyncio.TaskGroup() as group:
                     ticker = group.create_task(self._tick(mission))
                     consumer = group.create_task(self._consume_events(events, replans, mission))
-                    solve_started = asyncio.get_running_loop().time()
+                    solve_started = perf_counter()
                     initial_plan = group.create_task(self._call_algorithm(
                         planner.plan, mission.model_copy(deep=True), world, config.model_copy(deep=True)
                     ))
@@ -228,7 +243,7 @@ class PlanScheduler:
 
     async def _call_algorithm(self, algorithm: Callable[..., T], *args: Any) -> tuple[T | None, float, str | None]:
         # 算法预算和求解耗时使用单调时钟，仿真倍速只影响任务逻辑时长。
-        started = asyncio.get_running_loop().time()
+        started = perf_counter()
         try:
             output = await asyncio.wait_for(asyncio.to_thread(algorithm, *args), self._algorithm_budget())
         except Exception as exc:
@@ -378,6 +393,9 @@ class PlanScheduler:
                 job.cmd_id = cmd_id
                 job.progress = 0.0
                 await self.world_store.set_command(job.drone_id, job.node_id, cmd_id)
+                job.current_step = step
+                job.command_started = perf_counter()
+                self._record_command(job, "dispatch", "DISPATCHED", latency_ms=0.0)
 
             async def progress_cb(progress: float, command: str = cmd_id) -> None:
                 await self._update_progress(job, command, progress)
@@ -387,7 +405,10 @@ class PlanScheduler:
                     cmd_id, step["skill_name"], deepcopy(step["params"]), progress_cb
                 )
             except OSError as exc:
+                logger.warning("指令执行异常 drone_id=%s cmd_id=%s skill_name=%s",
+                               job.drone_id, cmd_id, step["skill_name"], exc_info=True)
                 reply = {"status": "FAILED", "error": str(exc)}
+            latency_ms = _elapsed_ms(job.command_started)
 
             async with self._lock:
                 if not await self._is_current(job, cmd_id):
@@ -395,6 +416,8 @@ class PlanScheduler:
                 assert self._graph is not None
                 node = self._graph.nodes[job.node_id]
                 status = reply.get("status", "FAILED" if reply.get("success") is False else "SUCCEEDED")
+                phase = {"SUCCEEDED": "succeeded", "PREEMPTED": "preempted"}.get(status, "failed")
+                self._record_command(job, phase, status, reply.get("error"), latency_ms=latency_ms)
                 if status != "SUCCEEDED":
                     await self._finish_execution(job)
                     await self._fail_node(node, str(reply.get("error") or status), skill=step["skill_name"])
@@ -415,6 +438,27 @@ class PlanScheduler:
                     job.cmd_id = None
                     self._graph.version += 1
                     self._wake.set()
+
+    def _record_command(
+        self, job: _Execution, phase: str, status: str, error: str | None = None, *, latency_ms: float | None = None,
+    ) -> None:
+        if job.cmd_id is None or job.current_step is None:
+            return
+        assert self._graph is not None
+        self.recorder.record_command({
+            "drone_id": job.drone_id, "node_id": job.node_id, "item_id": self._graph.nodes[job.node_id].item_id,
+            "cmd_id": job.cmd_id, "skill_name": job.current_step["skill_name"],
+            "phase": phase, "params": job.current_step["params"], "status": status, "error": error,
+            "latency_ms": _elapsed_ms(job.command_started) if latency_ms is None else latency_ms,
+        })
+
+    async def _cancel_command(self, job: _Execution) -> bool:
+        assert job.cmd_id is not None
+        started = perf_counter()
+        confirmed = await self.drones[job.drone_id].cancel_skill(job.cmd_id)
+        self._record_command(job, "cancel", "CONFIRMED" if confirmed else "UNCONFIRMED",
+                             None if confirmed else "未收到刹停确认", latency_ms=_elapsed_ms(started))
+        return confirmed
 
     async def _is_current(self, job: _Execution, cmd_id: str) -> bool:
         active = await self.world_store.is_active_command(job.drone_id, cmd_id)
@@ -478,6 +522,7 @@ class PlanScheduler:
     async def _fail_node(self, node: PlanNode, reason: str, *, skill: str | None = None) -> None:
         assert self._graph is not None
         self._node_failures[node.node_id] = f"{node.drone_id} 的 {skill or node.skill_name} 失败：{reason}"
+        logger.warning("节点失败 node_id=%s %s", node.node_id, self._node_failures[node.node_id])
         self._set_status(node, "FAILED")
         skipped = skip_dependents(self._graph, [node.node_id])
         await self.event_bus.publish(self._event(
@@ -578,7 +623,7 @@ class PlanScheduler:
             assert graph is not None
             version = graph.version
             kb = await self.world_store.snapshot()
-            started = asyncio.get_running_loop().time()
+            started = perf_counter()
             solve_time: float | None = None
             patch = None
             recorded = False
@@ -684,13 +729,14 @@ class PlanScheduler:
             job.braking = True
         # cancel_skill 的 True 表示飞机已刹停，确认后才移交指令和节点。
         confirmations = await asyncio.gather(*(
-            self.drones[job.drone_id].cancel_skill(job.cmd_id) for job in cancelled if job.cmd_id is not None
+            self._cancel_command(job) for job in cancelled if job.cmd_id is not None
         ))
         if not all(confirmations):
             await self._abort_locked(mission, "重规划接管未收到全部刹停确认")
             return result, False
         for job in cancelled:
             old_node = self._graph.nodes[job.node_id]
+            self._record_command(job, "preempted", "PREEMPTED")
             await self._save_progress(job, old_node)
             await self._finish_execution(job)
             if job.task is not None:
@@ -717,6 +763,7 @@ class PlanScheduler:
                 if job is not None:
                     assert self._graph is not None
                     node = self._graph.nodes[job.node_id]
+                    self._record_command(job, "failed", "FAILED", "遥测心跳超时")
                     await self._save_progress(job, node)
                     await self._finish_execution(job)
                     if job.task is not None:
@@ -761,6 +808,8 @@ class PlanScheduler:
         for job in list(self._executions.values()):
             assert self._graph is not None
             node = self._graph.nodes[job.node_id]
+            self._record_command(job, "cancel", f"EMERGENCY_{mode}_REQUESTED", reason, latency_ms=0.0)
+            self._record_command(job, "preempted", "PREEMPTED", reason)
             await self._save_progress(job, node)
             await self._finish_execution(job)
             self._set_status(node, "PREEMPTED")

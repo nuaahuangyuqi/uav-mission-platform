@@ -1,0 +1,8 @@
+id: coverage_gap_monitor
+name: 覆盖盲区闭环监控
+version: "1.0.0"
+category: monitor
+entry_point: plugin:CoverageGapMonitor
+supported_modes: [indoor, outdoor]
+author: UMP Team
+description: 在搜索分区或补看节点完成后检查真实视觉覆盖率，未达阈值时边沿触发盲区补看重规划事件。

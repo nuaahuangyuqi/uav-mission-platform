@@ -4,24 +4,31 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
+import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = REPO_ROOT / "launch.yaml"
-LOG_DIR = REPO_ROOT / "experiments" / "launch_logs"
+LOG_DIR = REPO_ROOT / "experiments" / "logs"
+SESSION_RETENTION = 10
 SERVICE_ORDER = ("simulator", "backend", "frontend")
 VALID_ACTIONS = {"start", "stop", "skip"}
 
@@ -29,7 +36,6 @@ VALID_ACTIONS = {"start", "stop", "skip"}
 @dataclass(frozen=True)
 class ServiceSpec:
     name: str
-    label: str
     host: str
     port: int
     cmd: list[str]
@@ -143,7 +149,7 @@ def build_simulator_spec(cfg: dict[str, Any], python_bin: str, args: argparse.Na
         if simple.get("max_altitude") is not None:
             cmd += ["--max-altitude", str(simple["max_altitude"])]
         summary = f"simple ({time_scale:g}x, drones={','.join(drones)})"
-        return ServiceSpec("simulator", "sim", host, port, cmd, REPO_ROOT, startup_timeout_sec=timeout, summary=summary), drones
+        return ServiceSpec("simulator", host, port, cmd, REPO_ROOT, startup_timeout_sec=timeout, summary=summary), drones
 
     if sim_type == "pybullet":
         pb_cfg = sim_cfg.get("pybullet") or {}
@@ -185,6 +191,11 @@ def build_simulator_spec(cfg: dict[str, Any], python_bin: str, args: argparse.Na
                 cmd.append("--gui-shadows")
         if merged.get("camera_hz") is not None:
             cmd += ["--camera-hz", str(merged["camera_hz"])]
+        if "initial_positions" in merged:
+            initial_positions = merged["initial_positions"]
+            if not isinstance(initial_positions, dict):
+                raise SystemExit("[错误] simulator.pybullet.initial_positions 须为无人机 ID 到 [x, y, z] 的映射")
+            cmd += ["--initial-positions", json.dumps(initial_positions, ensure_ascii=False)]
         scene_raw = merged.get("scene")
         if scene_raw:
             scene_path = Path(str(scene_raw))
@@ -200,7 +211,7 @@ def build_simulator_spec(cfg: dict[str, Any], python_bin: str, args: argparse.Na
             f"pybullet:{preset_name}（{mode_tag}，载荷={json.dumps(effective_payloads, ensure_ascii=False)}，"
             f"投送机={cargo_drones or '无'}）"
         )
-        return ServiceSpec("simulator", "sim", host, port, cmd, REPO_ROOT, startup_timeout_sec=timeout, summary=summary), drones
+        return ServiceSpec("simulator", host, port, cmd, REPO_ROOT, startup_timeout_sec=timeout, summary=summary), drones
 
     raise SystemExit(f"[错误] 不支持的仿真器类型 '{sim_type}'，仅支持 pybullet | simple")
 
@@ -234,7 +245,7 @@ def build_backend_spec(
         env[str(key)] = str(value)
 
     summary = f"http://{host}:{port} (clock={env['UMP_CLOCK_MODE']})"
-    return ServiceSpec("backend", "backend", host, port, cmd, REPO_ROOT, env=env, startup_timeout_sec=timeout, summary=summary)
+    return ServiceSpec("backend", host, port, cmd, REPO_ROOT, env=env, startup_timeout_sec=timeout, summary=summary)
 
 
 def build_frontend_spec(cfg: dict[str, Any]) -> ServiceSpec:
@@ -245,7 +256,7 @@ def build_frontend_spec(cfg: dict[str, Any]) -> ServiceSpec:
     # 使用 --strictPort 避免端口异常时 Vite 静默漂移到其他端口。
     cmd = ["npm", "run", "dev", "--", "--host", host, "--port", str(port), "--strictPort"]
     return ServiceSpec(
-        "frontend", "frontend", host, port, cmd, REPO_ROOT / "frontend",
+        "frontend", host, port, cmd, REPO_ROOT / "frontend",
         startup_timeout_sec=timeout, summary=f"http://{host}:{port}",
     )
 
@@ -305,11 +316,13 @@ def free_port(port: int, name: str, *, dry_run: bool) -> None:
         raise RuntimeError(f"无法释放端口 :{port}（{name}）")
 
 
-def wait_for_port(host: str, port: int, timeout_sec: float, proc: subprocess.Popen[Any]) -> bool:
+def wait_for_port(
+    host: str, port: int, timeout_sec: float, proc: subprocess.Popen[Any], *, stopping: Callable[[], bool] | None = None,
+) -> bool:
     probe_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None or (stopping is not None and stopping()):
             return False
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.3)
@@ -326,96 +339,143 @@ def build_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def terminate_group(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
+def signal_group(proc: subprocess.Popen[Any], sig: signal.Signals) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(proc.pid, sig)
     except ProcessLookupError:
         return
 
 
 def stop_processes(running: list[tuple[ServiceSpec, subprocess.Popen[Any]]]) -> None:
     for _, proc in reversed(running):
-        terminate_group(proc)
+        signal_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + 4.0
     for _, proc in reversed(running):
         remaining = max(0.0, deadline - time.monotonic())
         try:
             proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
+            signal_group(proc, signal.SIGKILL)
+            proc.wait()
+
+
+def create_log_session(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".lock").open("a") as lock:
+        # 并发启动时串行分配目录并更新 latest；同一秒启动则等下一秒。
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            now = datetime.now()
+            session = root / f"{now:%Y%m%d_%H%M%S}"
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                session.mkdir()
+                break
+            except FileExistsError:
+                time.sleep(1 - now.microsecond / 1_000_000)
+        pending_link = root / ".latest.tmp"
+        pending_link.unlink(missing_ok=True)
+        pending_link.symlink_to(session.name, target_is_directory=True)
+        pending_link.replace(root / "latest")
+        sessions = sorted(
+            path for path in root.iterdir()
+            if path != session and re.fullmatch(r"\d{8}_\d{6}", path.name) and not path.is_symlink() and path.is_dir()
+        )
+        sessions.append(session)
+        for old_session in sessions[:-SESSION_RETENTION]:
+            shutil.rmtree(old_session)
+    return session
 
 
-def stream_output(label: str, pipe: Any) -> None:
+def stream_output(
+    label: str, pipe: BinaryIO, service_log: BinaryIO, combined: BinaryIO, lock: threading.Lock,
+) -> None:
+    prefix = f"[{label}] ".encode()
     with pipe:
-        for line in iter(pipe.readline, ""):
-            sys.stdout.write(f"[{label}] {line}")
-            sys.stdout.flush()
+        for line in pipe:
+            service_log.write(line)
+            service_log.flush()
+            with lock:
+                entry = prefix + line
+                if not entry.endswith(b"\n"):
+                    entry += b"\n"
+                combined.write(entry)
+                combined.flush()
+                sys.stdout.write(entry.decode("utf-8", errors="replace"))
+                sys.stdout.flush()
 
 
-def run_foreground(specs: list[ServiceSpec]) -> int:
-    running: list[tuple[ServiceSpec, subprocess.Popen[str]]] = []
-    shutting_down = False
+def run_foreground(specs: list[ServiceSpec], session: Path) -> int:
+    running: list[tuple[ServiceSpec, subprocess.Popen[bytes]]] = []
+    readers: list[tuple[subprocess.Popen[bytes], threading.Thread]] = []
+    output_lock = threading.Lock()
+    stopping = False
 
-    def handle_signal(signum: int, _frame: Any) -> None:
-        nonlocal shutting_down
-        if shutting_down:
-            return
-        shutting_down = True
-        print(f"\n[停止] 收到信号 {signum}，正在关闭本次启动的服务...")
-        stop_processes(running)
+    def handle_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
 
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
+    with ExitStack() as logs:
+        combined = logs.enter_context((session / "combined.log").open("wb"))
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(sig, handle_signal)
+            logs.callback(signal.signal, sig, previous)
+        try:
+            for spec in specs:
+                if stopping:
+                    return 0
+                print(f"[启动] {spec.name}: {spec.summary}")
+                service_log = logs.enter_context((session / f"{spec.name}.log").open("wb"))
+                # 每个子进程独立进程组，确保停止时连同 npm 派生的 Vite 子进程一并退出。
+                proc = subprocess.Popen(
+                    spec.cmd,
+                    cwd=spec.cwd,
+                    env=build_env(spec.env),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                running.append((spec, proc))
+                assert proc.stdout is not None
+                reader = threading.Thread(
+                    target=stream_output, args=(spec.name, proc.stdout, service_log, combined, output_lock),
+                )
+                reader.start()
+                readers.append((proc, reader))
+                ready = wait_for_port(spec.host, spec.port, spec.startup_timeout_sec, proc, stopping=lambda: stopping)
+                if stopping:
+                    return 0
+                if not ready:
+                    code = proc.poll()
+                    reason = f"进程提前退出（exit={code}）" if code is not None else f"超过 {spec.startup_timeout_sec:g}s 未监听 :{spec.port}"
+                    print(f"[错误] {spec.name} 启动失败：{reason}")
+                    return 1
+                print(f"[就绪] {spec.name} 已监听 :{spec.port}")
 
-    try:
-        for spec in specs:
-            print(f"[启动] {spec.name}: {spec.summary}")
-            # 每个子进程独立进程组，确保停止时连同 npm 派生的 Vite 子进程一并退出。
-            proc = subprocess.Popen(
-                spec.cmd,
-                cwd=spec.cwd,
-                env=build_env(spec.env),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-            running.append((spec, proc))
-            threading.Thread(target=stream_output, args=(spec.label, proc.stdout), daemon=True).start()
-            if not wait_for_port(spec.host, spec.port, spec.startup_timeout_sec, proc):
-                code = proc.poll()
-                reason = f"进程提前退出（exit={code}）" if code is not None else f"超过 {spec.startup_timeout_sec:g}s 未监听 :{spec.port}"
-                print(f"[错误] {spec.name} 启动失败：{reason}")
-                stop_processes(running)
-                return 1
-            print(f"[就绪] {spec.name} 已监听 :{spec.port}")
-
-        print("[运行中] 所有已选服务均已就绪，按 Ctrl+C 停止本次启动的服务。")
-        while not shutting_down:
-            for spec, proc in running:
-                code = proc.poll()
-                if code is not None:
-                    print(f"[退出] {spec.name} 已退出（code={code}），正在收尾其余服务...")
-                    stop_processes(running)
-                    return code
-            time.sleep(0.3)
-        return 0
-    finally:
-        stop_processes(running)
+            print("[运行中] 所有已选服务均已就绪，按 Ctrl+C 停止本次启动的服务。")
+            print(f"[日志] {session}（latest: {session.parent / 'latest'}）")
+            while not stopping:
+                for spec, proc in running:
+                    code = proc.poll()
+                    if code is not None:
+                        print(f"[退出] {spec.name} 已退出（code={code}），正在收尾其余服务...")
+                        return code
+                time.sleep(0.3)
+            return 0
+        finally:
+            stop_processes(running)
+            for proc, reader in readers:
+                reader.join(timeout=1)
+                if reader.is_alive():
+                    # npm 等父进程可能先退出，此时由同组的子进程持有日志管道。
+                    signal_group(proc, signal.SIGKILL)
+                    reader.join()
 
 
-def run_background(specs: list[ServiceSpec]) -> int:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+def run_background(specs: list[ServiceSpec], session: Path) -> int:
     started: list[tuple[ServiceSpec, subprocess.Popen[Any], Path]] = []
 
     for spec in specs:
-        log_path = LOG_DIR / f"{spec.name}.log"
+        log_path = session / f"{spec.name}.log"
         print(f"[启动] {spec.name}: {spec.summary}")
         with log_path.open("wb") as log_file:
             proc = subprocess.Popen(
@@ -436,8 +496,7 @@ def run_background(specs: list[ServiceSpec]) -> int:
 
     print("\n=== 后台服务已就绪 ===")
     for spec, proc, log_path in started:
-        rel_log = log_path.relative_to(REPO_ROOT)
-        print(f"  - {spec.name:<9} PID={proc.pid:<7} :{spec.port:<5} {spec.summary} | 日志: {rel_log}")
+        print(f"  - {spec.name:<9} PID={proc.pid:<7} :{spec.port:<5} {spec.summary} | 日志: {log_path}")
     return 0
 
 
@@ -472,6 +531,9 @@ def main() -> int:
         return 0
 
     if args.dry_run:
+        combined_hint = "、combined.log" if run_mode == "foreground" else ""
+        print(f"[预览] 日志目录：{LOG_DIR}/<YYYYMMDD_HHMMSS>/（latest 指向最新会话，保留 {SESSION_RETENTION} 次）")
+        print(f"[预览] 日志文件：{'、'.join(f'{spec.name}.log' for spec in to_start)}{combined_hint}")
         for spec in to_start:
             env_hint = " ".join(f"{k}={shlex.quote(v)}" for k, v in spec.env.items())
             cmd_str = shlex.join(spec.cmd)
@@ -482,7 +544,11 @@ def main() -> int:
             print(f"       CMD: {cmd_str}")
         return 0
 
-    return run_background(to_start) if run_mode == "background" else run_foreground(to_start)
+    session = create_log_session(LOG_DIR)
+    try:
+        return run_background(to_start, session) if run_mode == "background" else run_foreground(to_start, session)
+    finally:
+        print(f"[日志] {session}（latest: {LOG_DIR / 'latest'}）")
 
 
 if __name__ == "__main__":

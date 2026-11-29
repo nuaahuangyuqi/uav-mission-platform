@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -7,6 +8,7 @@ from functools import partial
 from math import dist
 from queue import Empty, SimpleQueue
 from threading import Lock
+from time import perf_counter
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Response, WebSocket
@@ -19,6 +21,8 @@ from .wire import CACHE_LIMIT, CommandId, DroneConfiguration, EmergencyRequest, 
 
 TELEMETRY_PERIOD = 1 / 5
 DEFAULT_PREVIEW_HZ = 10.0
+SLOW_CALL_SECONDS = 0.5
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,17 +52,42 @@ class Simulation:
         self._packets: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
         self._coverage: dict[str, dict[str, Any]] = {}
 
-    async def call(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    async def call(
+        self, operation: Callable[..., Any], *args: Any, log_context: str | None = None, **kwargs: Any,
+    ) -> Any:
+        started = perf_counter()
         future: Future[Any] = Future()
         self._requests.put((partial(operation, *args, **kwargs), future))
         try:
-            return await asyncio.wrap_future(future)
-        except BusyDrone as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(404, exc.args[0]) from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+            result = await asyncio.wrap_future(future)
+        except (BusyDrone, KeyError, ValueError) as exc:
+            status = 409 if isinstance(exc, BusyDrone) else 404 if isinstance(exc, KeyError) else 422
+            detail = exc.args[0] if isinstance(exc, KeyError) else str(exc)
+            if log_context is not None:
+                logger.warning("HTTP %s %s sim_time=%.3f http_status=%s status=REJECTED latency_ms=%.1f error=%s",
+                               operation.__name__, log_context, self.snapshot().sim_time, status,
+                               (perf_counter() - started) * 1000, detail, exc_info=True)
+            raise HTTPException(status, detail) from exc
+        except Exception:
+            logger.error("HTTP %s %s sim_time=%.3f http_status=500 status=FAILED latency_ms=%.1f",
+                         operation.__name__, log_context or "", self.snapshot().sim_time,
+                         (perf_counter() - started) * 1000, exc_info=True)
+            raise
+        finally:
+            elapsed = perf_counter() - started
+            if elapsed > SLOW_CALL_SECONDS:
+                logger.warning("物理线程调用超时阈值 operation=%s %s latency_ms=%.1f",
+                               operation.__name__, log_context or "", elapsed * 1000)
+        if log_context is not None:
+            fields = result if isinstance(result, dict) else {}
+            status = fields.get("status", fields.get("drone_status", "OK"))
+            error = fields.get("error")
+            if fields.get("cancelled") is False:
+                error = "未取消该指令"
+            log = logger.warning if error or status == "FAILED" else logger.info
+            log("HTTP %s %s sim_time=%.3f http_status=200 status=%s latency_ms=%.1f error=%s", operation.__name__,
+                log_context, self.snapshot().sim_time, status, elapsed * 1000, error)
+        return result
 
     def snapshot(self) -> Snapshot:
         with self._lock:
@@ -97,6 +126,10 @@ class Simulation:
                     future.set_result(operation())
                 except (KeyError, ValueError) as exc:
                     future.set_exception(exc)
+                except Exception as exc:
+                    # HTTP 等待者也能收到异常，物理主循环仍按原行为退出。
+                    future.set_exception(exc)
+                    raise
         fleet = self.fleet
         self._packets.extend((fleet.tick, packet) for packet in fleet.step())
         attached = {key: drone for key, drone in fleet.drones.items() if "rgbd_camera" in drone.payloads}
@@ -163,19 +196,26 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
 
     @app.post("/drones/{drone_id}/configure")
     async def configure_drone(drone_id: str, request: DroneConfiguration) -> dict[str, Any]:
-        return await sim.call(fleet.configure_drone, drone_id, request)
+        return await sim.call(fleet.configure_drone, drone_id, request,
+                              log_context=f"drone_id={drone_id} cmd_id=- skill_name=-")
 
     @app.post("/drones/configure")
     async def configure_fleet(request: FleetConfiguration) -> list[dict[str, Any]]:
-        return await sim.call(fleet.configure_fleet, request.drones, replace=request.replace)
+        ids = [drone.drone_id for drone in request.drones]
+        return await sim.call(fleet.configure_fleet, request.drones, replace=request.replace,
+                              log_context=f"drone_id={ids} cmd_id=- skill_name=- replace={request.replace}")
 
     @app.post("/drones/{drone_id}/skill/execute")
     async def execute(drone_id: str, request: ExecuteRequest) -> dict[str, Any]:
-        return await sim.call(fleet.execute, drone_id, request.cmd_id, request.skill_name, request.params)
+        return await sim.call(
+            fleet.execute, drone_id, request.cmd_id, request.skill_name, request.params,
+            log_context=f"drone_id={drone_id} cmd_id={request.cmd_id} skill_name={request.skill_name}",
+        )
 
     @app.post("/drones/{drone_id}/skill/cancel")
     async def cancel(drone_id: str, request: CommandId) -> dict[str, Any]:
-        return await sim.call(fleet.cancel, drone_id, request.cmd_id)
+        return await sim.call(fleet.cancel, drone_id, request.cmd_id,
+                              log_context=f"drone_id={drone_id} cmd_id={request.cmd_id} skill_name=-")
 
     @app.get("/drones/{drone_id}/skills/{cmd_id}")
     async def query(drone_id: str, cmd_id: str) -> dict[str, Any]:
@@ -183,7 +223,10 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
 
     @app.post("/drones/{drone_id}/emergency_stop")
     async def stop(drone_id: str, request: EmergencyRequest) -> dict[str, bool]:
-        return await sim.call(fleet.emergency_stop, drone_id, request.mode)
+        drone = next((state for state in sim.snapshot().drones if state["drone_id"] == drone_id), {})
+        cmd_id = drone.get("active_cmd_id") or "-"
+        return await sim.call(fleet.emergency_stop, drone_id, request.mode,
+                              log_context=f"drone_id={drone_id} cmd_id={cmd_id} skill_name={request.mode}")
 
     @app.get("/world/export_map")
     async def export_map() -> dict[str, Any]:

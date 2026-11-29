@@ -3,6 +3,7 @@ import json
 import logging
 from collections import defaultdict
 from contextlib import suppress
+from time import perf_counter
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -19,6 +20,12 @@ from ump.interfaces.drone_plugin import PayloadCallback
 
 logger = logging.getLogger(__name__)
 Signal = float | dict[str, Any] | None
+
+
+def _error_summary(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}: {exc}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 class SimDroneConfig(BaseModel):
@@ -214,6 +221,7 @@ class SimDroneAdapter(DronePlugin):
         return self._http
 
     async def _read_telemetry(self, ready: asyncio.Event) -> None:
+        disconnected_at: float | None = None
         while True:
             try:
                 async with connect_ws(self._ws_url, open_timeout=self._config.request_timeout_sec, proxy=None) as socket:
@@ -227,6 +235,10 @@ class SimDroneAdapter(DronePlugin):
                             continue
                         await self._update_state(state)
                         if first_frame:
+                            if disconnected_at is not None:
+                                logger.info("遥测已重连 drone_id=%s outage_ms=%.1f", self.drone_id,
+                                            (perf_counter() - disconnected_at) * 1000)
+                                disconnected_at = None
                             # 连接之间发生的终态由 GET 对账，避免依赖 WS 重放。
                             for cmd_id in self._signals:
                                 self._notify(cmd_id, None)
@@ -241,8 +253,12 @@ class SimDroneAdapter(DronePlugin):
                             for entry in frame.get("payload_packets", ()):
                                 if entry["drone_id"] == self.drone_id:
                                     await self._forward_payload(entry["packet"])
+                    detail = f"close_code={socket.close_code}"
             except (OSError, WebSocketException, TimeoutError) as exc:
-                logger.debug("%s 遥测断开，准备重连：%s", self.drone_id, exc)
+                detail = _error_summary(exc)
+            if disconnected_at is None:
+                disconnected_at = perf_counter()
+                logger.warning("遥测断开，准备重连 drone_id=%s error=%s", self.drone_id, detail)
             await asyncio.sleep(self._config.reconnect_delay_sec)
 
     async def _forward_payload(self, packet: dict[str, Any]) -> None:
@@ -349,13 +365,6 @@ class SimDroneAdapter(DronePlugin):
             return type(value)(self._convert_nested(child, to_wire=to_wire) for child in value)
         return value
 
-    async def _query(self, cmd_id: str) -> dict[str, Any] | None:
-        response = await self._client().get(f"{self._drone_path}/skills/{quote(cmd_id, safe='')}")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return json.loads(response.content)
-
     async def execute_skill(
         self, cmd_id: str, skill_name: str, params: dict[str, Any], progress_cb: ProgressCallback,
     ) -> dict[str, Any]:
@@ -363,22 +372,34 @@ class SimDroneAdapter(DronePlugin):
         self._signals[cmd_id].add(signals)
         try:
             wire_params = self._command_params(skill_name, params)
+            started = perf_counter()
             try:
                 response = await self._client().post(f"{self._drone_path}/skill/execute", json={
                     "cmd_id": cmd_id, "skill_name": skill_name, "params": wire_params,
                 })
                 response.raise_for_status()
                 record = json.loads(response.content)
-            except httpx.TransportError as exc:
+            except httpx.HTTPError as exc:
                 # POST 可能已被处理，按原 cmd_id 查证后才判断结果。
+                latency_ms = (perf_counter() - started) * 1000
+                cause = _error_summary(exc)
+                reconcile_error = None
                 try:
                     record = await self._reconcile(cmd_id)
-                except httpx.TransportError as reconcile_error:
-                    raise OSError(f"指令 {cmd_id} 启动状态未知") from reconcile_error
+                    outcome = "404" if record is None else record["status"]
+                except (httpx.HTTPError, OSError) as lookup_exc:
+                    record = None
+                    reconcile_error = str(lookup_exc) if isinstance(lookup_exc, OSError) else _error_summary(lookup_exc)
+                    outcome = reconcile_error
+                logger.warning("指令启动请求失败 drone_id=%s cmd_id=%s skill_name=%s post_ms=%.1f error=%s reconcile=%s",
+                               self.drone_id, cmd_id, skill_name, latency_ms, cause, outcome)
                 if record is None:
-                    raise OSError(f"指令 {cmd_id} 启动状态未知") from exc
-            except httpx.HTTPStatusError as exc:
-                raise OSError(f"下发指令 {cmd_id} 失败：{exc.response.status_code}") from exc
+                    lookup = f"对账异常 {reconcile_error}" if reconcile_error is not None else "对账返回 404"
+                    raise OSError(f"指令 {cmd_id} 启动状态未知（POST 异常 {cause}；{lookup}）") from exc
+            else:
+                logger.info("指令启动回执 drone_id=%s cmd_id=%s skill_name=%s http_status=%s status=%s post_ms=%.1f",
+                            self.drone_id, cmd_id, skill_name, response.status_code, record["status"],
+                            (perf_counter() - started) * 1000)
             if record["status"] == "RUNNING":
                 indefinite = skill_name == "HOVER" and params.get("duration") is None
                 record = await self._wait_for_terminal(cmd_id, signals, progress_cb, indefinite=indefinite)
@@ -395,10 +416,29 @@ class SimDroneAdapter(DronePlugin):
                 del self._signals[cmd_id]
 
     async def _reconcile(self, cmd_id: str) -> dict[str, Any] | None:
+        started = perf_counter()
         try:
-            return await self._query(cmd_id)
+            response = await self._client().get(f"{self._drone_path}/skills/{quote(cmd_id, safe='')}")
+            if response.status_code != 404:
+                response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise OSError(f"指令对账失败：{exc.response.status_code}") from exc
+            logger.warning("指令对账失败 drone_id=%s cmd_id=%s latency_ms=%.1f error=%s", self.drone_id, cmd_id,
+                           (perf_counter() - started) * 1000, _error_summary(exc))
+            raise OSError(f"指令对账失败：{_error_summary(exc)}") from exc
+        except (httpx.HTTPError, OSError) as exc:
+            logger.warning("指令对账失败 drone_id=%s cmd_id=%s latency_ms=%.1f error=%s", self.drone_id, cmd_id,
+                           (perf_counter() - started) * 1000, _error_summary(exc))
+            raise
+        latency_ms = (perf_counter() - started) * 1000
+        if response.status_code == 404:
+            logger.warning("指令对账无记录 drone_id=%s cmd_id=%s http_status=404 latency_ms=%.1f",
+                           self.drone_id, cmd_id, latency_ms)
+            return None
+        record = json.loads(response.content)
+        log = logger.debug if record["status"] == "RUNNING" else logger.info
+        log("指令对账 drone_id=%s cmd_id=%s http_status=%s status=%s latency_ms=%.1f", self.drone_id, cmd_id,
+            response.status_code, record["status"], latency_ms)
+        return record
 
     async def _wait_for_terminal(
         self, cmd_id: str, signals: asyncio.Queue[Signal], progress_cb: ProgressCallback, *, indefinite: bool,
@@ -423,9 +463,8 @@ class SimDroneAdapter(DronePlugin):
                 try:
                     record = await self._reconcile(cmd_id)
                 except httpx.TransportError as exc:
-                    logger.debug("对账暂不可用：%s", exc)
                     if remaining <= 0:
-                        raise OSError(f"等待指令 {cmd_id} 终态超时") from exc
+                        raise OSError(f"等待指令 {cmd_id} 终态超时：{_error_summary(exc)}") from exc
                     next_query = self._clock.now() + interval
                     continue
                 if record is None:
@@ -450,16 +489,22 @@ class SimDroneAdapter(DronePlugin):
                 await progress_cb(signal)
 
     async def cancel_skill(self, cmd_id: str, timeout_sec: float = 3.0) -> bool:
+        started = perf_counter()
         try:
             response = await self._client().post(
                 f"{self._drone_path}/skill/cancel", json={"cmd_id": cmd_id}, timeout=timeout_sec,
             )
             response.raise_for_status()
         except (httpx.HTTPError, OSError) as exc:
-            logger.warning("%s 无法确认取消 %s：%s", self.drone_id, cmd_id, exc)
+            logger.warning("取消指令失败 drone_id=%s cmd_id=%s latency_ms=%.1f error=%s", self.drone_id, cmd_id,
+                           (perf_counter() - started) * 1000, _error_summary(exc))
             return False
         record = json.loads(response.content)
         confirmed = record["cancelled"] and record["drone_status"] in {"HOVERING", "IDLE"}
+        log = logger.info if confirmed else logger.warning
+        log("取消指令回执 drone_id=%s cmd_id=%s http_status=%s confirmed=%s drone_status=%s latency_ms=%.1f",
+            self.drone_id, cmd_id, response.status_code, confirmed, record["drone_status"],
+            (perf_counter() - started) * 1000)
         if confirmed and self._latest is not None and self._latest.active_cmd_id == cmd_id:
             # HTTP 回执已确认刹停，调用者无需再等待下一帧遥测。
             self._latest = self._latest.model_copy(update={
@@ -468,8 +513,15 @@ class SimDroneAdapter(DronePlugin):
         return confirmed
 
     async def emergency_stop(self, mode: Literal["HOVER", "RTL"] = "HOVER") -> None:
+        started = perf_counter()
+        cmd_id = self._latest.active_cmd_id if self._latest is not None else None
         try:
             response = await self._client().post(f"{self._drone_path}/emergency_stop", json={"mode": mode})
             response.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise OSError(f"{self.drone_id} 急停请求失败") from exc
+        except (httpx.HTTPError, OSError) as exc:
+            cause = _error_summary(exc)
+            logger.warning("急停请求失败 drone_id=%s cmd_id=%s mode=%s latency_ms=%.1f error=%s",
+                           self.drone_id, cmd_id, mode, (perf_counter() - started) * 1000, cause)
+            raise OSError(f"{self.drone_id} 急停请求失败：{cause}") from exc
+        logger.info("急停回执 drone_id=%s cmd_id=%s mode=%s http_status=%s latency_ms=%.1f", self.drone_id,
+                    cmd_id, mode, response.status_code, (perf_counter() - started) * 1000)

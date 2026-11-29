@@ -1,0 +1,47 @@
+{
+  "name": "64×64 米四机视觉覆盖测绘",
+  "setup": {
+    "drone_ids": ["scout_1", "scout_2", "scout_3", "scout_4", "standby_1", "standby_2"],
+    "task_plugin_id": "search_and_inspect",
+    "task_config": {"required_payloads": ["rgbd_camera"]},
+    "planner_plugin_id": "fov_obstacle_planner",
+    "planner_config": {"takeoff_altitude": 4.0},
+    "monitors": [
+      {"plugin_id": "virtual_target_and_battery", "config": {"enable_rgbd": false}}
+    ],
+    "items": [
+      {
+        "item_id": "survey_southwest",
+        "kind": "area",
+        "geometry": [
+          {"x": -32, "y": -32, "z": 4.0}, {"x": 0, "y": -32, "z": 4.0},
+          {"x": 0, "y": 0, "z": 4.0}, {"x": -32, "y": 0, "z": 4.0}
+        ]
+      },
+      {
+        "item_id": "survey_southeast",
+        "kind": "area",
+        "geometry": [
+          {"x": 0, "y": -32, "z": 4.0}, {"x": 32, "y": -32, "z": 4.0},
+          {"x": 32, "y": 0, "z": 4.0}, {"x": 0, "y": 0, "z": 4.0}
+        ]
+      },
+      {
+        "item_id": "survey_northwest",
+        "kind": "area",
+        "geometry": [
+          {"x": -32, "y": 0, "z": 4.0}, {"x": 0, "y": 0, "z": 4.0},
+          {"x": 0, "y": 32, "z": 4.0}, {"x": -32, "y": 32, "z": 4.0}
+        ]
+      },
+      {
+        "item_id": "survey_northeast",
+        "kind": "area",
+        "geometry": [
+          {"x": 0, "y": 0, "z": 4.0}, {"x": 32, "y": 0, "z": 4.0},
+          {"x": 32, "y": 32, "z": 4.0}, {"x": 0, "y": 32, "z": 4.0}
+        ]
+      }
+    ]
+  }
+}

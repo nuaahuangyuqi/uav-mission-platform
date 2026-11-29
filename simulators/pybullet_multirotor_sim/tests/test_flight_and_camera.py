@@ -17,6 +17,17 @@ from pybullet_sim.service import Simulation
 from pybullet_sim.wire import DroneConfiguration, FleetDroneConfiguration
 
 
+def test_fleet_steps_when_contact_query_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    monkeypatch.setattr(p, "getContactPoints", lambda **_: None)
+    try:
+        assert fleet.execute("uav_1", "takeoff", "TAKEOFF", {"altitude": 2})["status"] == "RUNNING"
+        fleet.step()
+        assert fleet.query("uav_1", "takeoff")["status"] == "RUNNING"
+    finally:
+        fleet.close()
+
+
 def test_gui_follow_switches_drones_and_retains_mouse_orbit(monkeypatch: pytest.MonkeyPatch) -> None:
     fleet = Fleet(load_scene(None), ["uav_1", "uav_2"])
     keys = {}

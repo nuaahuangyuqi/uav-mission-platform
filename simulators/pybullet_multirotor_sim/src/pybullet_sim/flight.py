@@ -1,3 +1,4 @@
+import logging
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,9 +20,10 @@ from .cargo import BOX_HALF_EXTENTS, GROUND_BOX_HEIGHT, MAX_FALL_SECONDS, Cargo
 from .scene import XYZ, Scene, build_scene
 from .wire import (
     CACHE_LIMIT, CARGO_DROPPER, DROP_PAYLOAD, SKILLS, Command, DroneConfiguration, DropPayload,
-    FleetDroneConfiguration, Goto, Hover, Params, ReturnHome, Status, StopMode, Takeoff,
+    FleetDroneConfiguration, Goto, GroundPose, Hover, Params, ReturnHome, Status, StopMode, Takeoff,
 )
 
+logger = logging.getLogger(__name__)
 PHYSICS_HZ = 240
 CONTROL_HZ = 48
 DT = 1 / CONTROL_HZ
@@ -52,6 +54,20 @@ def parse_drone_payloads(ids: Sequence[str], value: object) -> dict[str, list[st
             raise ValueError(f"无人机 {drone_id} 的载荷须为字符串列表")
         parsed[drone_id] = list(payloads)
     return parsed
+
+
+def parse_initial_positions(ids: Sequence[str], value: object) -> dict[str, GroundPose]:
+    if not isinstance(value, Mapping):
+        raise ValueError("初位配置须为无人机 ID 到 [x, y, z] 的映射")
+    poses = {}
+    for drone_id, coordinates in value.items():
+        if drone_id not in ids:
+            raise ValueError(f"初位配置包含未知无人机 ID：{drone_id}")
+        if not isinstance(coordinates, (list, tuple)) or len(coordinates) != 3:
+            raise ValueError(f"无人机 {drone_id} 的初位须为 [x, y, z]")
+        x, y, z = coordinates
+        poses[drone_id] = GroundPose(x=x, y=y, z=z)
+    return poses
 
 
 class BusyDrone(ValueError):
@@ -136,10 +152,12 @@ class Fleet:
         self, scene: Scene, ids: list[str], *, model: DroneModel = DroneModel.CF2X,
         gui: bool = False, gui_shadows: bool = False,
         drone_payloads: Mapping[str, Sequence[str]] | None = None,
+        initial_positions: Mapping[str, Sequence[float]] | None = None,
     ) -> None:
         if model not in (DroneModel.CF2X, DroneModel.CF2P):
             raise ValueError("机型须为 cf2x 或 cf2p")
         payloads_by_drone = parse_drone_payloads(ids, drone_payloads if drone_payloads is not None else {})
+        poses_by_drone = parse_initial_positions(ids, initial_positions if initial_positions is not None else {})
         self.scene = scene
         self.model = model
         self.gui = gui
@@ -158,7 +176,9 @@ class Fleet:
         blocked = unary_union([Polygon(obstacle.polygon).buffer(RADIUS) for obstacle in scene.obstacles])
         self.landing_area = self.fence.buffer(-RADIUS).difference(blocked)
         self.configure_fleet([
-            FleetDroneConfiguration(drone_id=drone_id, payloads=payloads_by_drone.get(drone_id))
+            FleetDroneConfiguration(
+                drone_id=drone_id, payloads=payloads_by_drone.get(drone_id), initial_pose=poses_by_drone.get(drone_id),
+            )
             for drone_id in ids
         ])
 
@@ -555,7 +575,7 @@ class Fleet:
         motion = drone.motion
         if motion is None and drone.recovery_body is None:
             return
-        contacts = p.getContactPoints(bodyA=drone.body, physicsClientId=self.client)
+        contacts = p.getContactPoints(bodyA=drone.body, physicsClientId=self.client) or ()
         cargo_bodies = {aircraft.cargo.body for aircraft in self.drones.values() if aircraft.cargo is not None}
         obstacle_contacts = [hit for hit in contacts if hit[2] != self.ground and hit[2] not in cargo_bodies and hit[8] <= 0]
         departing = motion is not None and motion.skill == "LAND" and len(motion.waypoints) > 1
@@ -667,6 +687,10 @@ class Fleet:
     def _finish_motion(self, drone: Drone, status: Status, error: str | None = None) -> None:
         if drone.motion is not None:
             command = drone.motion.command
+            if status in {"FAILED", "PREEMPTED"}:
+                log = logger.warning if status == "FAILED" else logger.info
+                log("指令终态 drone_id=%s cmd_id=%s skill_name=%s sim_time=%.3f status=%s error=%s",
+                    drone.drone_id, command.cmd_id, drone.motion.skill, self.sim_time, status, error)
             drone.motion = None
             self._terminal(drone, command, status, error)
 

@@ -1,0 +1,8 @@
+id: recon_confirm_delivery
+name: 异构侦察查证与物资投送
+version: "1.0.0"
+category: task
+entry_point: plugin:ReconConfirmDeliveryTask
+supported_modes: [indoor, outdoor]
+author: UMP Team
+description: 异构机群协同任务：搜索机分区视觉搜寻与盲区补看，发现投放区后抵近查证确认，跨机解锁投送机防冲突精准投送。

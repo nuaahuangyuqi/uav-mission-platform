@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from time import monotonic
@@ -12,6 +13,7 @@ from .flight import Command, Drone, DroneConfiguration, Fleet, FleetDroneConfigu
 
 PHYSICS_PERIOD = 1 / 20
 TELEMETRY_PERIOD = 1 / 5
+logger = logging.getLogger(__name__)
 
 
 class CommandId(BaseModel):
@@ -34,11 +36,15 @@ class FleetConfiguration(BaseModel):
 
 async def advance_fleet(fleet: Fleet) -> None:
     previous = monotonic()
-    while True:
-        await asyncio.sleep(PHYSICS_PERIOD)
-        current = monotonic()
-        fleet.step((current - previous) * fleet.time_scale)
-        previous = current
+    try:
+        while True:
+            await asyncio.sleep(PHYSICS_PERIOD)
+            current = monotonic()
+            fleet.step((current - previous) * fleet.time_scale)
+            previous = current
+    except Exception:
+        logger.error("运动学步进异常 sim_time=%.3f", fleet.sim_time, exc_info=True)
+        raise
 
 
 def create_app(
@@ -62,6 +68,7 @@ def create_app(
     def require_drone(drone_id: str) -> Drone:
         drone = fleet.drones.get(drone_id)
         if drone is None:
+            logger.warning("未知无人机 drone_id=%s sim_time=%.3f http_status=404", drone_id, fleet.sim_time)
             raise HTTPException(404, f"未知无人机 {drone_id}")
         return drone
 
@@ -78,18 +85,28 @@ def create_app(
         try:
             return fleet.configure_fleet(request.drones, replace=request.replace)
         except ValueError as exc:
+            logger.warning("机群配置拒绝 drone_ids=%s sim_time=%.3f http_status=422 error=%s",
+                           [drone.drone_id for drone in request.drones], fleet.sim_time, exc)
             raise HTTPException(422, str(exc)) from exc
 
     @app.post("/drones/{drone_id}/skill/execute")
     async def execute(drone_id: str, request: ExecuteRequest) -> Command:
-        return fleet.execute(require_drone(drone_id), request.cmd_id, request.skill_name, request.params)
+        command = fleet.execute(require_drone(drone_id), request.cmd_id, request.skill_name, request.params)
+        if command.status == "FAILED":
+            logger.warning("指令拒绝 drone_id=%s cmd_id=%s skill_name=%s sim_time=%.3f status=%s error=%s",
+                           drone_id, request.cmd_id, request.skill_name, fleet.sim_time, command.status, command.error)
+        return command
 
     @app.post("/drones/{drone_id}/skill/cancel")
     async def cancel(drone_id: str, request: CommandId) -> dict[str, Any]:
         drone = require_drone(drone_id)
         cancelled = fleet.cancel(drone, request.cmd_id)
-        if not cancelled and drone.motion is not None:
-            raise HTTPException(409, "取消请求与当前运行指令不符")
+        if not cancelled:
+            status = 409 if drone.motion is not None else 200
+            logger.warning("取消未确认 drone_id=%s cmd_id=%s sim_time=%.3f http_status=%s",
+                           drone_id, request.cmd_id, fleet.sim_time, status)
+            if status == 409:
+                raise HTTPException(409, "取消请求与当前运行指令不符")
         return {"cancelled": cancelled, "drone_status": drone.resting_status}
 
     @app.get("/drones/{drone_id}/skills/{cmd_id}")

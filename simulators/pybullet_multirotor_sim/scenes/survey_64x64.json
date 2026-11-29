@@ -1,0 +1,114 @@
+{
+  "map_id": "pybullet_survey_64x64",
+  "name": "PyBullet 64×64 米多障碍测绘场",
+  "crs": "ENU",
+  "frame": {
+    "geofence_polygon": [[-60, -60], [60, -60], [60, 60], [-60, 60]],
+    "min_alt": 0.5,
+    "max_alt": 22.0
+  },
+  "obstacles": [
+    {
+      "obstacle_id": "southwest_office",
+      "name": "西南办公楼",
+      "polygon": [[-29, -28], [-21, -28], [-21, -22], [-29, -22]],
+      "height": 7.8
+    },
+    {
+      "obstacle_id": "southwest_l_wall",
+      "name": "西南 L 形院墙",
+      "polygon": [[-18, -19], [-8, -19], [-8, -18], [-17, -18], [-17, -10], [-18, -10]],
+      "height": 5.5
+    },
+    {
+      "obstacle_id": "southwest_shed",
+      "name": "西南设备间",
+      "polygon": [[-27, -13], [-23, -13], [-23, -8], [-27, -8]],
+      "height": 2.5
+    },
+    {
+      "obstacle_id": "southwest_annex",
+      "name": "西南附楼",
+      "polygon": [[-10, -30], [-5, -30], [-5, -25], [-10, -25]],
+      "height": 3.6
+    },
+    {
+      "obstacle_id": "southeast_lane_west",
+      "name": "东南廊道西墙",
+      "polygon": [[8, -27], [9, -27], [9, -12], [8, -12]],
+      "height": 4.8
+    },
+    {
+      "obstacle_id": "southeast_lane_east",
+      "name": "东南廊道东墙",
+      "polygon": [[13, -27], [14, -27], [14, -12], [13, -12]],
+      "height": 5.2
+    },
+    {
+      "obstacle_id": "southeast_workshop",
+      "name": "东南车间",
+      "polygon": [[20, -25], [29, -25], [29, -18], [20, -18]],
+      "height": 6.5
+    },
+    {
+      "obstacle_id": "southeast_depot",
+      "name": "东南器材库",
+      "polygon": [[22, -12], [28, -12], [28, -7], [22, -7]],
+      "height": 3.3
+    },
+    {
+      "obstacle_id": "central_tower",
+      "name": "中央高塔",
+      "polygon": [[-2, -3], [2, -3], [3, -2], [3, 2], [2, 3], [-2, 3], [-3, 2], [-3, -2]],
+      "height": 8.5
+    },
+    {
+      "obstacle_id": "northwest_u_wall",
+      "name": "西北 U 形院墙",
+      "polygon": [[-27, 14], [-16, 14], [-16, 23], [-17, 23], [-17, 15], [-26, 15], [-26, 23], [-27, 23]],
+      "height": 5.9
+    },
+    {
+      "obstacle_id": "northwest_office",
+      "name": "西北实验楼",
+      "polygon": [[-13, 21], [-5, 21], [-5, 28], [-13, 28]],
+      "height": 7.4
+    },
+    {
+      "obstacle_id": "northwest_utility",
+      "name": "西北配电房",
+      "polygon": [[-30, 4], [-24, 4], [-24, 8], [-30, 8]],
+      "height": 3.0
+    },
+    {
+      "obstacle_id": "northwest_partition",
+      "name": "西北隔墙",
+      "polygon": [[-15, 5], [-7, 8], [-7.5, 9.5], [-15.5, 6.5]],
+      "height": 4.5
+    },
+    {
+      "obstacle_id": "northeast_factory_west",
+      "name": "东北一号厂房",
+      "polygon": [[7, 15], [15, 15], [15, 25], [7, 25]],
+      "height": 6.2
+    },
+    {
+      "obstacle_id": "northeast_factory_east",
+      "name": "东北二号厂房",
+      "polygon": [[19, 17], [28, 17], [28, 25], [19, 25]],
+      "height": 7.2
+    },
+    {
+      "obstacle_id": "northeast_annex",
+      "name": "东北厂房附楼",
+      "polygon": [[19, 8], [25, 8], [27, 11], [25, 13], [19, 13]],
+      "height": 3.8
+    },
+    {
+      "obstacle_id": "northeast_column",
+      "name": "东北测试柱",
+      "polygon": [[8, 5], [11, 5], [11, 8], [8, 8]],
+      "height": 4.1
+    }
+  ]
+}
