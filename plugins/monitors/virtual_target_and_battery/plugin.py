@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from math import dist, floor, hypot
 from typing import Any, Literal
@@ -135,7 +136,9 @@ class VirtualTargetAndBattery(MonitorPlugin):
             except ValidationError as exc:
                 logger.warning("%s 相机覆盖包无效：%s", drone_id, exc)
                 return None, []
-            return _coverage_delta(drone_id, coverage, kb, drone.status != "IDLE"), []
+            # 逐格遮挡和多边形求交在快照上计算，避免拖住遥测和 HTTP 所在的事件循环。
+            delta = await asyncio.to_thread(_coverage_delta, drone_id, coverage, kb, drone.status != "IDLE")
+            return delta, []
         if not options.enable_rgbd or packet.get("type") != "vision_detection":
             return None, []
         if options.replan_on_vision and (drone.status not in {"EXECUTING", "HOVERING"} or drone.pose.z <= 0):

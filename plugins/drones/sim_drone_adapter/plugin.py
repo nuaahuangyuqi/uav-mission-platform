@@ -253,6 +253,8 @@ class SimDroneAdapter(DronePlugin):
                             for entry in frame.get("payload_packets", ()):
                                 if entry["drone_id"] == self.drone_id:
                                     await self._forward_payload(entry["packet"])
+                        # WS 有积压帧时 recv 不一定挂起，逐帧让出执行机会给指令 I/O。
+                        await asyncio.sleep(0)
                     detail = f"close_code={socket.close_code}"
             except (OSError, WebSocketException, TimeoutError) as exc:
                 detail = _error_summary(exc)
@@ -371,12 +373,17 @@ class SimDroneAdapter(DronePlugin):
         signals: asyncio.Queue[Signal] = asyncio.Queue()
         self._signals[cmd_id].add(signals)
         try:
-            wire_params = self._command_params(skill_name, params)
+            path = f"{self._drone_path}/skill/execute"
+            payload = {"cmd_id": cmd_id, "skill_name": skill_name, "params": self._command_params(skill_name, params)}
             started = perf_counter()
             try:
-                response = await self._client().post(f"{self._drone_path}/skill/execute", json={
-                    "cmd_id": cmd_id, "skill_name": skill_name, "params": wire_params,
-                })
+                try:
+                    response = await self._client().post(path, json=payload)
+                except httpx.ConnectTimeout:
+                    # 新建连接超时只重试一次。同一 cmd_id 由执行端去重。
+                    logger.warning("指令建连超时，重试一次 drone_id=%s cmd_id=%s skill_name=%s elapsed_ms=%.1f",
+                                   self.drone_id, cmd_id, skill_name, (perf_counter() - started) * 1000)
+                    response = await self._client().post(path, json=payload)
                 response.raise_for_status()
                 record = json.loads(response.content)
             except httpx.HTTPError as exc:

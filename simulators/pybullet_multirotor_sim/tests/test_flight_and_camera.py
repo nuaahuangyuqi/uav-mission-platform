@@ -4,16 +4,17 @@ from typing import Any
 import numpy as np
 import pybullet as p
 import pytest
+from fastapi.testclient import TestClient
 from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel
 from numpy.typing import NDArray
 from shapely.geometry import Point, Polygon
 
 from pybullet_sim import camera
-from pybullet_sim.flight import CONTROL_HZ, Fleet
+from pybullet_sim.flight import CONTROL_HZ, PHYSICS_HZ, Fleet
 from pybullet_sim.gui import GuiControls
 from pybullet_sim.scene import load_scene
-from pybullet_sim.service import Simulation
+from pybullet_sim.service import Simulation, create_app
 from pybullet_sim.wire import DroneConfiguration, FleetDroneConfiguration
 
 
@@ -24,6 +25,63 @@ def test_fleet_steps_when_contact_query_returns_none(monkeypatch: pytest.MonkeyP
         assert fleet.execute("uav_1", "takeoff", "TAKEOFF", {"altitude": 2})["status"] == "RUNNING"
         fleet.step()
         assert fleet.query("uav_1", "takeoff")["status"] == "RUNNING"
+    finally:
+        fleet.close()
+
+
+def test_fleet_retries_kinematic_read_without_repeating_the_physics_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    read_pose = p.getBasePositionAndOrientation
+    advance = p.stepSimulation
+    attempts = 0
+    advances = 0
+    fail_persistently = False
+
+    def read_with_fault(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2 or fail_persistently:
+            raise p.error("GetBasePositionAndOrientation failed.")
+        return read_pose(*args, **kwargs)
+
+    def count_steps(**kwargs: Any) -> Any:
+        nonlocal advances
+        advances += 1
+        return advance(**kwargs)
+
+    monkeypatch.setattr(p, "getBasePositionAndOrientation", read_with_fault)
+    monkeypatch.setattr(p, "stepSimulation", count_steps)
+    try:
+        assert fleet.env is not None
+        fleet.step()
+        assert advances == fleet.env.step_counter == PHYSICS_HZ // CONTROL_HZ
+        fail_persistently = True
+        attempts = 0
+        with pytest.raises(p.error, match="GetBasePositionAndOrientation failed") as fault:
+            fleet.step()
+        assert attempts == 2
+        assert any("body_ids=" in note for note in fault.value.__notes__)
+        assert any("uav_1" in note for note in fault.value.__notes__)
+    finally:
+        fleet.close()
+
+
+def test_websocket_sends_cached_coverage_once_per_connection() -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    sim = Simulation(fleet, camera.Camera(45), camera_hz=CONTROL_HZ)
+    try:
+        sim.step()
+        with TestClient(create_app(sim, {})) as client, client.websocket_connect("/ws/telemetry") as socket:
+            first = socket.receive_json()["payload_packets"]
+            assert [entry["packet"]["type"] for entry in first] == ["camera_coverage"]
+            assert socket.receive_json()["payload_packets"] == []
+            with client.websocket_connect("/ws/telemetry") as newcomer:
+                assert newcomer.receive_json()["payload_packets"] == first
+            sim.step()
+            while not (frame := socket.receive_json())["payload_packets"]:
+                assert frame["sim_time"] < fleet.sim_time
+            assert frame["payload_packets"][0]["packet"]["type"] == "camera_coverage"
+            assert socket.receive_json()["payload_packets"] == []
     finally:
         fleet.close()
 

@@ -320,7 +320,7 @@ class Platform:
         try:
             if self.running and self.active_run_id is not None:
                 run = self.runs[self.active_run_id]
-                await run.scheduler.stop("HOVER")
+                await run.scheduler.stop("HOVER", source="shutdown")
                 done, _ = await asyncio.wait([run.task], timeout=6.0)
                 if not done:
                     run.task.cancel()

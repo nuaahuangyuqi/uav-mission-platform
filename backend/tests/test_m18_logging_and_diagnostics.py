@@ -68,6 +68,74 @@ async def test_adapter_preserves_post_timeout_when_reconcile_returns_404(caplog:
     assert "skill_name=HOVER" in caplog.text and "reconcile=404" in caplog.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_adapter_retries_connect_timeout_once_with_same_command(recover: bool) -> None:
+    registry = PluginRegistry()
+    registry.scan(ROOT / "plugins" / "drones" / "sim_drone_adapter")
+    adapter = registry.get("sim_drone_adapter").plugin
+    posts = []
+    queries = []
+    progresses = []
+    cmd_id = "retry_000001"
+
+    def simulate(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+            if len(posts) == 1 or not recover:
+                raise httpx.ConnectTimeout("mock connect timeout", request=request)
+            return httpx.Response(200, json={"cmd_id": cmd_id, "status": "SUCCEEDED", "result": {}})
+        queries.append(request.url.path)
+        return httpx.Response(404)
+
+    async def progress(value: float) -> None:
+        progresses.append(value)
+
+    async with httpx.AsyncClient(base_url="http://simulator", transport=httpx.MockTransport(simulate)) as client:
+        adapter._http = client
+        if recover:
+            assert (await adapter.execute_skill(cmd_id, "HOVER", {}, progress))["status"] == "SUCCEEDED"
+        else:
+            with pytest.raises(OSError, match="ConnectTimeout.*404"):
+                await adapter.execute_skill(cmd_id, "HOVER", {}, progress)
+
+    assert posts == [{"cmd_id": cmd_id, "skill_name": "HOVER", "params": {}}] * 2
+    assert queries == ([] if recover else [f"/drones/uav_1/skills/{cmd_id}"])
+    assert progresses == ([1.0] if recover else [])
+
+
+@pytest.mark.asyncio
+async def test_shutdown_records_only_acknowledged_stops_as_preempted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a, b = FakeDrone("a", airborne=True), FakeDrone("b", airborne=True)
+    scheduler, mission, _ = setup(tmp_path, a, b)
+    planner = FakePlanner(graph(node("hold-a"), node("hold-b", "b")))
+
+    async def unreachable(_mode: str) -> None:
+        raise OSError("仿真器已断开")
+
+    monkeypatch.setattr(a, "emergency_stop", unreachable)
+    async with asyncio.timeout(2):
+        run = asyncio.create_task(scheduler.run(mission, planner, Config(), run_id="shutdown"))
+        await asyncio.gather(a.calls.get(), b.calls.get())
+        await scheduler.stop(source="shutdown")
+        assert await run == "ABORTED"
+
+    assert b.stops == ["HOVER"]
+    assert scheduler.failure_reason == "平台服务关闭"
+    assert scheduler.recorder.directory is not None
+    (event,) = [json.loads(line) for line in (scheduler.recorder.directory / "events.jsonl").read_text().splitlines()]
+    assert event["event_type"] == "EMERGENCY_STOP" and event["payload"]["requested_by"] == "shutdown"
+    records = [json.loads(line) for line in (scheduler.recorder.directory / "commands.jsonl").read_text().splitlines()]
+    assert [record["status"] for record in records if record["drone_id"] == "a"] == [
+        "DISPATCHED", "EMERGENCY_HOVER_REQUESTED", "EMERGENCY_HOVER_UNCONFIRMED",
+    ]
+    assert [record["status"] for record in records if record["drone_id"] == "b"] == [
+        "DISPATCHED", "EMERGENCY_HOVER_REQUESTED", "PREEMPTED",
+    ]
+
+
 def test_diagnose_matches_failed_command_and_prints_summary(tmp_path: Path) -> None:
     run = tmp_path / "20261130_120000_m18"
     session = tmp_path / "session"

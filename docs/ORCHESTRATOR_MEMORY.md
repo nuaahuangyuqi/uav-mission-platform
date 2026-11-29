@@ -7,14 +7,18 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M18_LOGGING_AND_DIAGNOSTICS`（四层轻量级统一日志与一键排障体系 + `SimDroneAdapter` 原始异常透传 + PyBullet `getContactPoints()` 空值崩溃修复）
-* **当前子状态**：`APPROVED`（2026-11-30 独立抽检全绿放行）
-* **验收证据**：
-  1. `pytest backend/tests/test_m18_logging_and_diagnostics.py backend/tests/test_launch_config.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`：`15 passed in 2.63s`；
-  2. `./scripts/launch.py --preset recon_delivery_6uav --dry-run` 通过（清晰输出 `experiments/logs/<YYYYMMDD_HHMMSS>/` 与 4 份日志文件）；
-  3. `python scripts/diagnose_run.py` 实跑通过，直接输出 5 段排障摘要；
-  4. Python AST 六大红线扫描：`REDLINE_VIOLATIONS: []`，无越界文件。
-* **后续待办/可选方向**：原生 GUI 实飞验证 6 机异构任务（启动 `./scripts/launch.py --preset recon_delivery_6uav`，在控制台导入仿真地图与 `recon_delivery_6uav_64x64.preset.json`），异常时直接跑 `./scripts/diagnose_run.py` 秒定位。
+* **当前所处阶段**：`M19_TIMELINE_SCRUB_REPLAY`（前端执行时间轴拖动回看 + 拖至末尾自动回归实时 + 默认实时模式）
+* **当前子状态**：`PROMPT_ISSUED`（2026-11-30 已向用户输出 Codex 执行提示词，等待 Codex 实装与自验后回报）
+* **本次下发核心目标**：
+  1. 纯前端改造（零后端/仿真器改动），在 `frontend/src/api/useRun.ts`（或独立轻量缓冲模块）为当前运行维护有界内存时间线历史帧（含 `world`、`plan` 引用、轨迹截断长度、`covered_cells` 共享池计数、事件时间戳）；
+  2. 默认实时模式（`playbackIndex === null`）；向左拖动滑块或操作回放控件切入回看模式，后台 WS 静默续录不抢焦点；拖至最右端或点击「回到实时」无缝切回实时模式；任务结束后保留历史帧支持复盘，开启新任务时清空；
+  3. 地图（Cesium + Canvas 2D）、监控面板与时间轴甘特节点在回看模式下同步呈现历史时刻，且 `CesiumMapEngine` 在回看模式禁用位姿平滑插值（`instantPose: true`）避免拖影；顶部安全控制（悬停/返航急停）、任务运行态与告警始终绑定实时态；
+  4. 前端构建（`tsc --noEmit` + `npm run build`）与红线零违规验证通过。
+* **重点待查验收项**：
+  1. `covered_cells` 与 `tracks` 均采用共享存储 + 索引计数，绝不每帧深拷贝大数组；
+  2. 实时模式（运行中与非运行态）行为与改前 100% 一致；任务结束后仍可拖动回看；
+  3. 回看模式下禁用地图右键事件注入/单机恢复误操作，且 UI 明确标识回看状态；
+  4. `frontend/` 类型检查与 Vite 生产构建全绿，无后端越界修改。
 
 ---
 

@@ -26,6 +26,7 @@
 | 搜索覆盖与视野遮挡修复 | 覆盖图元同步替换、RGB-D 遮挡裁剪与净空覆盖率 | `DONE` | 2026-11-30 | 14 项 PyBullet、13 项 M9/M15 测试、前端构建及 Chrome 像素检查通过 |
 | M17 | 六机多障碍场景与视觉覆盖测绘 | `IN_PROGRESS` | — | 19 项仿真和 12 项后端测试通过，实测六机接入与四区预检 |
 | M18 | 四层日志、任务现场包与一键诊断 | `DONE` | 2026-11-30 | 15 项专项测试、启动预览及最新任务诊断通过 |
+| 六机运行故障修复 | 指令下发、覆盖遥测、物理状态读取与退出记录 | `DONE` | 2026-11-30 | 改前复现超时，改后 GUI 145 秒和最终无头 160 秒分别收到 116 / 143 条启动回执 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -129,6 +130,7 @@
 | `backend/src/ump/core/{logging_setup,recorder,scheduler}.py`、`ump/{main,api/missions_api}.py` | 后端启动配置日志，任务 API 传入插件 ID，调度器把指令阶段、逻辑时间和运行日志交给记录器 |
 | `plugins/drones/sim_drone_adapter/plugin.py` | 沿用原 `cmd_id` 进行 HTTP 对账，保留原始 POST 异常和查询结果，记录取消、急停、断流及恢复 |
 | `pybullet_sim/{__main__,service,flight}.py`、`sim_server/{__main__,service}.py` | 各仿真进程独立配置日志。PyBullet 记录关键路由、物理调用耗时及异常堆栈，运动学仿真记录拒绝和步进故障 |
+| `pybullet_sim/{service,flight}.py`、`sim_drone_adapter/plugin.py`、`virtual_target_and_battery/plugin.py`、`core/scheduler.py` | 仿真端按连接发送新增覆盖观测并重读瞬态失败的机体状态。适配器复用指令 ID 重试并逐帧让出事件循环。监控器在工作线程计算覆盖。调度器分别记录停止原因和执行端回执 |
 | `scripts/diagnose_run.py` | 从实验目录读取结论、配置、事件及指令，用 `cmd_id` 在指定启动会话中定位仿真日志 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
@@ -323,6 +325,7 @@ npm run dev
 - 后端进程用 `UMP_LOG_LEVEL` 调整控制台级别，仿真器用 `UMP_SIM_LOG_LEVEL`。默认 `INFO`，另支持 `DEBUG`、`WARNING`、`ERROR`。`httpx` 在后端使用 `DEBUG` 时放开，其余级别默认为 `WARNING`。
 - `ExperimentRecorder.runtime_log() -> Iterator[None]` 作为上下文管理器挂载并关闭文件处理器。`record_command(record: dict[str, Any]) -> None` 自动补齐 `ClockProvider.now()`。`PlanScheduler.run(..., *, run_id=None, planner_plugin_id=None, monitor_plugin_ids=None)` 接受可选的归档标签，原调用仍有效。
 - `./scripts/diagnose_run.py [实验目录或 run_id] [--session 启动会话目录]` 默认选 `experiments/` 的最新任务和 `experiments/logs/latest`。查历史故障时可用 `--session experiments/logs/<YYYYMMDD_HHMMSS>` 指定当时的会话。
+- `PlanScheduler.stop(mode="HOVER", *, source="operator")` 默认记录操作员急停。平台收尾传入 `source="shutdown"`，事件带 `requested_by`。`commands.jsonl` 的 `EMERGENCY_HOVER_UNCONFIRMED` / `EMERGENCY_RTL_UNCONFIRMED` 表示执行端未确认，原指令仍可按 ID 对账。
 
 ## 4. 解耦与红线合规自检
 
@@ -354,6 +357,7 @@ npm run dev
 - [x] 搜索覆盖修复用 `rg` 扫描双向跨层导入（红线 1）、内核和 API 具体插件导入（红线 2）、直接墙钟及常用 Pydantic v1 写法，均零命中。视线、网格和区域相交使用米制 ENU，坐标对齐只在适配器边界完成（红线 3）。相机沿用控制 tick，调度器沿用注入时钟（红线 4）。监控读取快照，调度器串行处理相机包并经 `KBDelta` 原子更新（红线 5）。地图读取通用场景数据，配置表单仍由 `config_json_schema` 渲染（红线 6）。视野顶点数通过 Pydantic v2 `field_validator` 校验。
 - [x] M17 的启动配置经 CLI 传到独立仿真器，实测平台通过 HTTP 和 WebSocket 接入（红线 1）。测试通过清单查找现有插件（红线 2）。初位采用米制 ENU 和 Pydantic v2 `GroundPose` 校验（红线 3）。遥测继续按仿真 tick 推进（红线 4），覆盖格沿用快照和 `KBDelta` 合并（红线 5），预设通过现有 Schema 表单导入（红线 6）。变更的生产 Python 文件静态扫描跨层导入、直接墙钟及 Pydantic v1 API 均零命中。
 - [x] M18 的 AST 扫描覆盖两套仿真、后端和插件。双向跨层导入、内核和 API 的具体插件导入、直接 `time.time()` 和常用 Pydantic v1 写法均零命中（红线 1、2、4）。指令记录直接读取内核 ENU 参数（红线 3），知识库仍经 `WorldStore` 更新（红线 5）。前端 Schema 管线和依赖清单无差异（红线 6）。运行记录用注入时钟，运维日志用 `logging` 格式化时间，调用耗时用 `perf_counter()`。
+- [x] 六机故障修复的 6 个生产文件通过 AST 检查，双向跨层导入、内核具体插件导入、直接墙钟和 Pydantic v1 导入零命中。适配器仍走 Wire HTTP/WS，覆盖观测仍为 ENU，经原有快照和 `KBDelta` 合并。重试复用 Wire 指令体和请求超时，前端动态 Schema 沿用原管线。
 
 ## 5. 实跑测试与客观验收记录
 
@@ -483,10 +487,16 @@ npm run dev
 
 - 2026-11-30 02:33 六机 GUI 运行 `99c14dbaac2e44e29f8a6cba3dcbdfa3`。用 `ump` 运行 `python scripts/diagnose_run.py` 并与 `experiments/logs/20261130_023310/` 及本次任务原始日志交叉核对。02:34:47–48 的 `_000028` 至 `_000032` 五条 `GOTO` 均在 `connect_tcp` 超时，首条对账同样超时，其余四条返回 404。仿真日志随后记录 `_000033` 至 `_000036` 启动成功。`_000027` 的平台 POST 耗时 5.32 秒，对应仿真接口内耗时 40.9 毫秒。连接延迟发生在哪一侧仍需分段测量。
 - 同次运行 02:35:54.610，`Fleet.step()` 调用 `BaseAviary.step()` 时，PyBullet 读取机体位姿报 `GetBasePositionAndOrientation failed`，进程退出并断开六路遥测。后端清理会调用 `scheduler.stop("HOVER")`，与人工急停共用事件和文案。本次收尾记录为 `ABORTED / 操作员急停`，六条急停请求均因连接失败而无执行端确认。本次为日志排查，未重跑任务。
+- 六机故障修复回放使用 02:33 归档任务的区域与旧搜投规划器，经临时端口、内存数据库和一个平台任务 WS 订阅运行。为复现六机同时工作，六架均挂载相机与虚拟投放载荷。现行异构预设直接搭配旧任务会因没有同机双载荷而被预检拒绝。改前 GUI 复现建连超时与指令失败并中止，修复后 GUI 跑满 145 秒窗口，116 次启动获 HTTP 200，仿真时钟超过原位姿故障的 88.875 秒。后端健康探测的中位数从 0.563 秒降至 0.059 秒，最大值从 2.958 秒降至 0.534 秒。主动结束观测时六条 HOVER 均获确认，任务终态记录为「平台服务关闭」。原始日志保存在 `/tmp/ump-six-repair.Nr8cX8/{baseline-six,fixed-gui}/`。
+- 第一轮修复后，同配置无头回放跑满 145 秒，105 次启动获 HTTP 200，后端健康探测中位 0.252 秒、最大 1.772 秒。后段有 7 次指令对账报错和 5 次建连重试，5 条重试指令在收尾时仍未收到启动回执。使用 `ump` 运行临时对照脚本 `/tmp/ump-six-repair.Nr8cX8/replay.py`，参数依次为 `gui baseline-six`、`gui fixed-gui`、`headless fixed-headless`，三次均设 `--seconds 145`。修复后的回放按观察窗口主动收尾。
+- 将覆盖计算移到工作线程并在遥测帧之间让出执行机会后，以 `headless fixed-headless-final --seconds 160` 复测。143 次指令启动均获 HTTP 200，137 次成功完成，余下 6 条在试验收尾获确认并抢占。建连重试、对账失败、节点失败和物理主循环异常均为 0。后端健康探测最大 0.702 秒。最后一条启动时仿真钟为 140.854 秒。日志在 `/tmp/ump-six-repair.Nr8cX8/fixed-headless-final/`，回放止于主动收尾。
+- 最终代码在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m18_logging_and_diagnostics.py backend/tests/test_scheduler.py backend/tests/test_api_m3.py backend/tests/test_drone_adapter_compliance.py backend/tests/test_m9_fov_search_and_camera_ui.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`，`39 passed, 23 warnings in 74.49s`。故障注入覆盖首次建连失败和重试耗尽、读超时对账、瞬态位姿读取失败且无重复物理步、持续位姿失败日志、覆盖首帧与更新、部分急停无回执。回归另覆盖完整的单机 FOV 任务和 5× 适配器契约。警告来自 Gymnasium 的浮点精度和 Starlette TestClient 的依赖弃用提示。
 
 ## 6. 实现决策说明与下一阶段衔接提示
 
-- 六机 GUI 故障后续修复建议：先以同配置做 DIRECT／GUI 对照。用 `./scripts/launch.py --preset recon_delivery_6uav --headless --dry-run` 核对无头入口，预览退出码为 0。位姿读取故障应在物理步进边界记录 client、机号与 body ID，并区分正常关闭和异常中止。下发超时先记录两端事件循环延迟和 HTTP 分段耗时，同连接只发送更新的相机覆盖包；短时建连失败可用原 `cmd_id` 限次重试。后端退出触发的 HOVER 应记录独立来源及确认结果。以上为待验证的修复方案。
+- 机体状态读取遇到 `pybullet.error` 时，若客户端仍在线就只重读一遍位姿和速度。物理步进和控制输入不重放。再次失败时保留原异常，并在日志记录客户端、刚体 ID 和机号映射后退出。由于改前 GUI 回放自然复现的是建连超时，位姿读取失败由故障注入分别验证瞬态恢复和持续失败。
+- PyBullet 在 WS 首帧发送当前覆盖观测，后续按观测 tick 发送更新。指令终态和其它载荷包沿用各自游标。启动 POST 遇到 `ConnectTimeout` 时仅复用相同请求体重试一次。读超时仍按原 ID 查状态，重试也失败时进入现有对账流程。平台急停保留本地节点抢占记录，收到执行端确认后才将对应指令记为 `PREEMPTED`。
+- 覆盖监控用 `asyncio.to_thread` 对现有世界快照计算 `KBDelta`。调度器仍按原顺序处理监控器和应用增量。适配器处理完一帧后主动让出事件循环，使已在 WS 缓冲中的帧与指令 HTTP 协程轮流推进。
 
 - M18 的启动目录由本地时间命名，同秒并发启动时等到下一秒分配。保留数量在 `scripts/launch.py` 的 `SESSION_RETENTION` 调整，`latest` 以相对软链接原子替换。
 - `runtime.log` 记录 `INFO` 及以上。根 logger 的文件处理器按任务上下文排除其他运行及超时后迟归的规划线程，平台后台遥测等进程日志在任务期间也会进入该文件。任务结束即移除并关闭处理器。

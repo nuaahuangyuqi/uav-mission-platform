@@ -32,7 +32,7 @@ class Snapshot:
     drones: list[dict[str, Any]]
     skill_events: tuple[tuple[int, dict[str, Any]], ...]
     payload_packets: tuple[tuple[int, dict[str, Any]], ...]
-    coverage_packets: tuple[dict[str, Any], ...] = ()
+    coverage_packets: tuple[tuple[int, dict[str, Any]], ...] = ()
 
 
 class Simulation:
@@ -50,7 +50,7 @@ class Simulation:
         self._observation_poses: dict[str, tuple[int, XYZ, float]] = {}
         self._preview_requests: set[str] = set()
         self._packets: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
-        self._coverage: dict[str, dict[str, Any]] = {}
+        self._coverage: dict[str, tuple[int, dict[str, Any]]] = {}
 
     async def call(
         self, operation: Callable[..., Any], *args: Any, log_context: str | None = None, **kwargs: Any,
@@ -174,7 +174,7 @@ class Simulation:
             for packet in packets:
                 entry = {"drone_id": drone.drone_id, "packet": packet}
                 if packet["type"] == "camera_coverage":
-                    self._coverage[drone.drone_id] = entry
+                    self._coverage[drone.drone_id] = (fleet.tick, entry)
                 else:
                     self._packets.append((fleet.tick, entry))
         snapshot = Snapshot(
@@ -248,6 +248,7 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
         current = sim.snapshot()
         skill_cursor = current.skill_events[-1][0] if current.skill_events else 0
         packet_cursor = current.tick
+        coverage_cursor = -1
         try:
             while True:
                 frame = sim.snapshot()
@@ -257,12 +258,15 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
                     "drones": frame.drones,
                     "skill_events": [event for index, event in frame.skill_events if index > skill_cursor],
                     "payload_packets": [
-                        *frame.coverage_packets, *(packet for tick, packet in frame.payload_packets if tick > packet_cursor),
+                        *(packet for tick, packet in frame.coverage_packets if tick > coverage_cursor),
+                        *(packet for tick, packet in frame.payload_packets if tick > packet_cursor),
                     ],
                 })
                 if frame.skill_events:
                     skill_cursor = frame.skill_events[-1][0]
                 packet_cursor = frame.tick
+                # 新连接收到最新覆盖；后续只发有新观测的无人机。
+                coverage_cursor = frame.tick
                 await asyncio.sleep(TELEMETRY_PERIOD)
         except (OSError, WebSocketDisconnect):
             return

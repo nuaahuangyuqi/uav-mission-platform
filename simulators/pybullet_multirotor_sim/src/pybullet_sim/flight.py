@@ -81,6 +81,22 @@ class SceneAviary(CtrlAviary):
             p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0, physicsClientId=self.getPyBulletClient())
         super()._housekeeping()
 
+    def _updateAndStoreKinematicInformation(self) -> None:
+        try:
+            super()._updateAndStoreKinematicInformation()
+        except p.error as first_error:
+            context = f"client={self.CLIENT} body_ids={self.DRONE_IDS.tolist()}"
+            if not p.isConnected(self.CLIENT):
+                first_error.add_note(context)
+                raise
+            # 物理步可能已经推进。只重读位姿和速度，不能重跑整个 step。
+            try:
+                super()._updateAndStoreKinematicInformation()
+            except p.error as retry_error:
+                retry_error.add_note(context)
+                raise
+            logger.warning("PyBullet 机体状态重读成功 %s error=%s", context, first_error)
+
 
 @dataclass
 class Motion:
@@ -402,7 +418,11 @@ class Fleet:
         if self.env is None:
             return []
         actions = np.array([self._control(drone) for drone in self.drones.values()])
-        observations, _, _, _, _ = self.env.step(actions)
+        try:
+            observations, _, _, _, _ = self.env.step(actions)
+        except p.error as exc:
+            exc.add_note(f"sim_time={self.sim_time:.3f} drone_bodies={[(key, drone.body) for key, drone in self.drones.items()]}")
+            raise
         packets = []
         for drone, state in zip(self.drones.values(), observations, strict=True):
             drone.observation = state

@@ -231,11 +231,11 @@ class PlanScheduler:
                     self.recorder.finalize(self.state, self.failure_reason, final_world)
         return self.state
 
-    async def stop(self, mode: StopMode = "HOVER") -> None:
+    async def stop(self, mode: StopMode = "HOVER", *, source: Literal["operator", "shutdown"] = "operator") -> None:
         if self.state == "IDLE" or self.state in TERMINAL_STATES:
             return
         await self.event_bus.publish(self._event(
-            "EMERGENCY_STOP", "scheduler", {"mode": mode}, severity="CRITICAL"
+            "EMERGENCY_STOP", "scheduler", {"mode": mode, "requested_by": source}, severity="CRITICAL"
         ))
 
     def _algorithm_budget(self) -> float:
@@ -545,7 +545,8 @@ class PlanScheduler:
                 self.recorder.record_event(event)
                 if event.event_type == "EMERGENCY_STOP":
                     mode: StopMode = "RTL" if event.payload.get("mode") == "RTL" else "HOVER"
-                    await self._abort(mission, "操作员急停", mode=mode)
+                    reason = "平台服务关闭" if event.payload.get("requested_by") == "shutdown" else "操作员急停"
+                    await self._abort(mission, reason, mode=mode)
                 elif self.state not in TERMINAL_STATES:
                     if event.event_type == "NEW_TASK_ITEM":
                         async with self._lock:
@@ -805,13 +806,11 @@ class PlanScheduler:
         self.failure_reason = reason
         logger.warning("任务 %s 已中止，原因 %s", mission.mission_id, reason)
         kb = await self.world_store.snapshot()
-        for job in list(self._executions.values()):
+        jobs = self._executions.copy()
+        for job in jobs.values():
             assert self._graph is not None
             node = self._graph.nodes[job.node_id]
-            self._record_command(job, "cancel", f"EMERGENCY_{mode}_REQUESTED", reason, latency_ms=0.0)
-            self._record_command(job, "preempted", "PREEMPTED", reason)
             await self._save_progress(job, node)
-            await self._finish_execution(job)
             self._set_status(node, "PREEMPTED")
             skip_dependents(self._graph, [node.node_id])
             if job.task is not None:
@@ -824,10 +823,27 @@ class PlanScheduler:
             and (drone.pose.z > 0 or drone.status in {"EXECUTING", "HOVERING", "RTL"} or drone.active_cmd_id is not None)
         ]
         try:
-            await asyncio.gather(*(adapter.emergency_stop(mode) for adapter in airborne))
+            await asyncio.gather(*(self._stop_on_abort(adapter, mode, jobs.get(adapter.drone_id)) for adapter in airborne))
         finally:
+            for job in jobs.values():
+                await self._finish_execution(job)
             self._stopping.set()
             self._wake.set()
+
+    async def _stop_on_abort(self, adapter: DronePlugin, mode: StopMode, job: _Execution | None) -> None:
+        started = perf_counter()
+        if job is not None:
+            self._record_command(job, "cancel", f"EMERGENCY_{mode}_REQUESTED", latency_ms=0.0)
+        try:
+            await adapter.emergency_stop(mode)
+        except OSError as exc:
+            logger.warning("急停未确认 drone_id=%s mode=%s error=%s", adapter.drone_id, mode, exc)
+            if job is not None:
+                self._record_command(job, "cancel", f"EMERGENCY_{mode}_UNCONFIRMED", str(exc),
+                                     latency_ms=_elapsed_ms(started))
+        else:
+            if job is not None:
+                self._record_command(job, "preempted", "PREEMPTED", latency_ms=_elapsed_ms(started))
 
     def _event(
         self, event_type: EventType, source: str, payload: dict[str, Any], *,
