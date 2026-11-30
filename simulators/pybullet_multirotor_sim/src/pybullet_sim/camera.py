@@ -10,7 +10,7 @@ import numpy as np
 import pybullet as p
 from numpy.typing import NDArray
 from PIL import Image
-from scipy.ndimage import find_objects, label
+from scipy.ndimage import label
 from shapely import prepare
 from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon
@@ -21,7 +21,7 @@ from .scene import XY, XYZ, Obstacle
 WIDTH, HEIGHT = 160, 120
 HFOV = 60.0
 NEAR, FAR = 0.05, 30.0
-MIN_BALL_PIXELS = 12
+MIN_RED_PIXELS = 12
 MIN_DROP_ZONE_PIXELS = 18
 COVERAGE_CELL_M = 0.5
 LOGGER = getLogger(__name__)
@@ -45,13 +45,12 @@ class CameraFrame:
 class Camera:
     def __init__(
         self, pitch_deg: float, *, width: int = WIDTH, height: int = HEIGHT, gui: bool = False,
-        obstacles: Sequence[Obstacle] = (), coverage: bool = True,
+        obstacles: Sequence[Obstacle] = (),
     ) -> None:
         self.pitch_deg = pitch_deg
         self.width, self.height = width, height
         self.center = np.array((width / 2, height / 2))
         self.focal = width / (2 * tan(radians(HFOV) / 2))
-        self.coverage = coverage
         self.vfov = degrees(2 * atan(height / (2 * self.focal)))
         self.projection = p.computeProjectionMatrixFOV(self.vfov, width / height, NEAR, FAR)
         self.renderer = p.ER_BULLET_HARDWARE_OPENGL if gui else p.ER_TINY_RENDERER
@@ -101,9 +100,11 @@ class Camera:
         depth = FAR * NEAR / (FAR - (FAR - NEAR) * raw)
         packets = []
         if observe:
-            if self.coverage:
-                packets.append(self._ground_coverage(eye, forward, right, up, depth))
-            for target_label, hit in _detections(rgb, depth):
+            packets.append(self._ground_coverage(eye, forward, right, up, depth))
+            for target_label, hit in (("red_ball", _red_centroid(rgb, depth)),
+                                      ("drop_zone", _drop_zone_centroid(rgb, depth))):
+                if hit is None:
+                    continue
                 u, v, distance, area = hit
                 dx, dy = (np.array((u + 0.5, v + 0.5)) - self.center) / self.focal
                 camera_ray = forward + dx * right - dy * up
@@ -116,7 +117,6 @@ class Camera:
                     "type": "vision_detection", "label": target_label,
                     "pose": {"x": x, "y": y, "z": z},
                     "confidence": min(0.99, 0.55 + area / 300), "pixel_area": area,
-                    "frame_timestamp": timestamp,
                 })
         gray = (255 * (1 - np.clip(depth / 12.0, 0, 1))).astype(np.uint8)
         rgb.setflags(write=False)
@@ -186,58 +186,41 @@ def _jpeg(pixels: NDArray[np.uint8]) -> bytes:
     return buffer.getvalue()
 
 
-Centroid = tuple[float, float, float, int]
-
-
-def _detections(
+def _red_centroid(
     rgb: NDArray[np.uint8], depth: NDArray[np.float64],
-) -> list[tuple[str, Centroid]]:
+) -> tuple[float, float, float, int] | None:
     red, green, blue = rgb.transpose(2, 0, 1)
-    detections = [
-        (name, hit)
-        for name, mask in (
-            ("red_ball", (red >= 100) & (green < 65) & (blue < 65)),
-            ("blue_ball", (blue >= 100) & (green < 65) & (red < 65)),
-        )
-        for hit in _components_centroids(mask, depth)
-    ]
-    drop_zone = _drop_zone_centroid(rgb, depth)
-    if drop_zone is not None:
-        detections.append(("drop_zone", drop_zone))
-    return detections
+    mask = (red >= 100) & (green < 65) & (blue < 65)
+    return _component_centroid(mask, depth, MIN_RED_PIXELS)
 
 
 def _drop_zone_centroid(
     rgb: NDArray[np.uint8], depth: NDArray[np.float64],
-) -> Centroid | None:
+) -> tuple[float, float, float, int] | None:
     red, green, blue = rgb.transpose(2, 0, 1)
     # 阴影会整体压低琥珀色的亮度，仍可用红蓝差与绿红比例识别色块。
     mask = ((red >= 130) & (green >= 95) & (blue <= 65) & (red.astype(np.int16) - blue >= 100)
             & (1.5 * green >= red) & (green <= red))
-    return max(_components_centroids(mask, depth, MIN_DROP_ZONE_PIXELS), key=lambda hit: hit[3], default=None)
+    return _component_centroid(mask, depth, MIN_DROP_ZONE_PIXELS)
 
 
-def _components_centroids(
-    mask: NDArray[np.bool_], depth: NDArray[np.float64], min_pixels: int = MIN_BALL_PIXELS,
-) -> list[Centroid]:
+def _component_centroid(
+    mask: NDArray[np.bool_], depth: NDArray[np.float64], min_pixels: int,
+) -> tuple[float, float, float, int] | None:
     if np.count_nonzero(mask) < min_pixels:
-        return []
+        return None
     regions, _ = label(mask)
     areas = np.bincount(regions[mask])
-    hits = []
-    for region, bounds in enumerate(find_objects(regions), start=1):
-        area = int(areas[region])
-        if area < min_pixels:
-            continue
-        y_slice, x_slice = bounds
-        ys, xs = np.nonzero(regions[bounds] == region)
-        ys += y_slice.start
-        xs += x_slice.start
-        u, v = float(xs.mean()), float(ys.mean())
-        # 只用连通域里质心邻近的像素，避免把边缘处的背景深度带进结果。
-        near_center = (np.abs(xs - u) <= 2.5) & (np.abs(ys - v) <= 2.5)
-        samples = depth[ys[near_center], xs[near_center]]
-        samples = samples[(samples >= NEAR) & (samples < FAR)]
-        if samples.size:
-            hits.append((u, v, float(np.median(samples)), area))
-    return hits
+    largest = int(areas.argmax())
+    area = int(areas[largest])
+    if area < min_pixels:
+        return None
+    ys, xs = np.nonzero(regions == largest)
+    u, v = float(xs.mean()), float(ys.mean())
+    # 只用连通域里质心邻近的像素，避免把边缘处的背景深度带进结果。
+    near_center = (np.abs(xs - u) <= 2.5) & (np.abs(ys - v) <= 2.5)
+    samples = depth[ys[near_center], xs[near_center]]
+    samples = samples[(samples >= NEAR) & (samples < FAR)]
+    if not samples.size:
+        return None
+    return u, v, float(np.median(samples)), area

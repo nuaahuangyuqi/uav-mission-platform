@@ -17,7 +17,6 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from .cargo import BOX_HALF_EXTENTS, GROUND_BOX_HEIGHT, MAX_FALL_SECONDS, Cargo
-from .persons import Persons
 from .scene import XYZ, Scene, build_scene
 from .wire import (
     CACHE_LIMIT, CARGO_DROPPER, DROP_PAYLOAD, SKILLS, Command, DroneConfiguration, DropPayload,
@@ -176,7 +175,6 @@ class Fleet:
         payloads_by_drone = parse_drone_payloads(ids, drone_payloads if drone_payloads is not None else {})
         poses_by_drone = parse_initial_positions(ids, initial_positions if initial_positions is not None else {})
         self.scene = scene
-        self.persons = Persons(scene.persons, scene.obstacles) if scene.persons is not None else None
         self.model = model
         self.gui = gui
         self.gui_shadows = gui_shadows
@@ -320,8 +318,6 @@ class Fleet:
         # 只保留 scene.py 的地面，避免两个共面的碰撞体与渲染表面。
         p.removeBody(env.PLANE_ID, physicsClientId=client)
         self.ground = build_scene(self.scene, client)
-        if self.persons is not None:
-            self.persons.attach(client)
         for drone, body in zip(self.drones.values(), env.DRONE_IDS, strict=True):
             drone.body = int(body)
             drone.recovery_body = None
@@ -421,8 +417,6 @@ class Fleet:
         self.tick += 1
         if self.env is None:
             return []
-        if self.persons is not None:
-            self.persons.step(self.env.getPyBulletClient(), DT)
         actions = np.array([self._control(drone) for drone in self.drones.values()])
         try:
             observations, _, _, _, _ = self.env.step(actions)

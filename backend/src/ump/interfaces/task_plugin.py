@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -8,8 +8,6 @@ from ump.core.models import FrameConfig, MissionIR, SpatialTaskItem, WorldKB
 
 
 class TaskPlugin(ABC):
-    goal_triggers_replan: ClassVar[bool] = False
-
     @abstractmethod
     def get_config_model(self) -> type[BaseModel]: ...
 

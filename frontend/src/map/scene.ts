@@ -1,4 +1,4 @@
-import type { Frame, Origin, PointENU, Target, XY } from '../types';
+import type { Frame, Origin, PointENU, XY } from '../types';
 import type { EntitySelection, MapSceneSnapshot } from './types';
 
 export const DEFAULT_ORIGIN: Origin = { lon: 118.789846, lat: 31.938635, alt_amsl: 0 };
@@ -7,17 +7,6 @@ export const originOf = (scene?: MapSceneSnapshot) => scene?.frame.geo_origin ??
 export const ground = { floor: 0, solid: .01, grid: .03, task: .05, coverage: .09, fence: .13, footprint: .16 };
 export const flatPoints = (points: XY[], z = 0): PointENU[] => points.map(([x, y]) => ({ x, y, z }));
 export const entityKey = (kind: EntitySelection['kind'], id: string) => kind + ':' + id;
-
-export function targetMarkerStyle(target: Target) {
-  const status = target.attributes?.status_text;
-  const color = target.attributes?.marker_color;
-  return {
-    text: typeof status === 'string' && status && status !== target.label ? target.label + ' · ' + status : target.label,
-    color: typeof color === 'string' ? color : undefined,
-    fallback: target.confirmed ? '#56e49b' : '#ffb760',
-  };
-}
-
 export type Shape = {
   key: string; points: PointENU[]; color: string; dash?: boolean; polygon?: boolean;
   height?: number; label?: string; selection?: EntitySelection; fillOnly?: boolean;

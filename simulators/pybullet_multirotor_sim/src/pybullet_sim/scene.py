@@ -65,17 +65,6 @@ class RedBall(SceneModel):
     radius: float = Field(default=0.3, gt=0)
 
 
-class PersonConfig(SceneModel):
-    polygon: list[XY]
-    friendly_count: int = Field(default=3, ge=0)
-    intruder_count: int = Field(default=3, ge=0)
-    person_seed: int = 42
-    friendly_speed: float = Field(default=0.7, ge=0)
-    intruder_speed: float = Field(default=0.7, ge=0)
-
-    _validate_polygon = field_validator("polygon")(validate_polygon)
-
-
 class Scene(SceneModel):
     map_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
@@ -84,7 +73,6 @@ class Scene(SceneModel):
     obstacles: list[Obstacle] = Field(default_factory=list)
     targets: list[RedBall] = Field(default_factory=list)
     drop_zones: list[DropZone] = Field(default_factory=list)
-    persons: PersonConfig | None = None
 
     @model_validator(mode="after")
     def validate_geometry(self) -> Self:
@@ -96,8 +84,6 @@ class Scene(SceneModel):
         obstacles = [Polygon(item.polygon) for item in self.obstacles]
         if any(not fence.covers(polygon) for polygon in obstacles):
             raise ValueError("障碍物须位于围栏内")
-        if self.persons is not None and not fence.covers(Polygon(self.persons.polygon)):
-            raise ValueError("人员漫游区须位于围栏内")
         for item in self.targets:
             footprint = Point(item.x, item.y).buffer(item.radius)
             if not fence.covers(footprint) or any(shape.intersects(footprint) for shape in obstacles):

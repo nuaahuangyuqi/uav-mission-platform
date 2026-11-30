@@ -3,7 +3,7 @@ import type { Drone } from '../../types';
 import { llaToEnu } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
 import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
-import { boundsPoints, createCoverageCache, DRONE_FOOTPRINT_M, entityKey, ground, originOf, scaleInfo, sceneShapes, siteGrid, targetMarkerStyle } from '../scene';
+import { boundsPoints, createCoverageCache, DRONE_FOOTPRINT_M, entityKey, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { Shape } from '../scene';
 import type { Basemap, EntitySelection, IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, ViewMode } from '../types';
 
@@ -205,18 +205,13 @@ export class CesiumMapEngine implements IMapEngine {
     for (const target of scene.targets) {
       const id = entityKey('target', target.target_id);
       live.add(id);
-      const { text, color: markerColor, fallback } = targetMarkerStyle(target);
-      const signature = JSON.stringify([target.pose, markerColor, fallback, text]);
+      const signature = JSON.stringify([target.pose, target.confirmed, target.label]);
       if (!changed && this.shapeSignatures.get(id) === signature) continue;
       this.shapeSignatures.set(id, signature);
-      const customColor = markerColor ? C.Color.fromCssColorString(markerColor) : undefined;
-      const color = customColor ?? C.Color.fromCssColorString(fallback);
-      mark(id, { position: this.cartesian(target.pose),
-        ...(customColor ? { point: { pixelSize: 14, color, outlineColor: C.Color.WHITE,
-          outlineWidth: 1, disableDepthTestDistance: Infinity } } : { billboard: {
-          image: '/icons/target.svg', width: 30, height: 30, color, disableDepthTestDistance: Infinity,
-        } }),
-        label: { text, fillColor: color, font: '13px sans-serif', showBackground: true,
+      const color = C.Color.fromCssColorString(target.confirmed ? '#56e49b' : '#ffb760');
+      mark(id, { position: this.cartesian(target.pose), billboard: {
+        image: '/icons/target.svg', width: 30, height: 30, color, disableDepthTestDistance: Infinity,
+      }, label: { text: target.label, fillColor: color, font: '13px sans-serif', showBackground: true,
         pixelOffset: new C.Cartesian2(0, -24), disableDepthTestDistance: Infinity } }, { kind: 'target', id: target.target_id });
     }
     const droneKeys = new Set<string>();

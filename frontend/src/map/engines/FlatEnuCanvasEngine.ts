@@ -1,7 +1,7 @@
 import { llaToEnu, enuToLla } from '../../utils/geo';
 import { droneStatusLabel } from '../../utils/labels';
 import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
-import { boundsPoints, createCoverageCache, originOf, scaleInfo, sceneShapes, siteGrid, targetMarkerStyle } from '../scene';
+import { boundsPoints, createCoverageCache, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, EntitySelection } from '../types';
 
 const icon = (path: string) => { const image = new Image(); image.src = path; return image; };
@@ -202,11 +202,8 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       if (shape.selection) this.hits.push({ path, selection: shape.selection });
       if (shape.label) this.paintLabel(ctx, mapped[0], shape.label, shape.color, false);
     }
-    for (const target of scene.targets) {
-      const { text, color, fallback } = targetMarkerStyle(target);
-      const markerColor = color && CSS.supports('color', color) ? color : undefined;
-      this.marker(ctx, target.pose, text, markerColor ?? fallback, { kind: 'target', id: target.target_id }, true, markerColor);
-    }
+    for (const target of scene.targets) this.marker(ctx, target.pose, target.label,
+      target.confirmed ? '#58e5a3' : '#ffc26a', { kind: 'target', id: target.target_id });
     for (const drone of scene.drones) this.marker(ctx, drone.pose,
       scene.layers.labels ? [drone.drone_id, drone.battery_pct.toFixed(0) + '%', droneStatusLabel(drone)].join(' · ') : '',
       drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', { kind: 'drone', id: drone.drone_id }, drone.status !== 'OFFLINE');
@@ -247,7 +244,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     ctx.fillStyle = color; ctx.beginPath(); ctx.arc(...point, radius, 0, Math.PI * 2); ctx.fill();
   }
   private marker(ctx: CanvasRenderingContext2D, point: PointENU, label: string, color: string,
-    selection: EntitySelection, online = true, markerColor?: string) {
+    selection: EntitySelection, online = true) {
     const pixel = this.project(point);
     const [x, y] = pixel;
     const drone = selection.kind === 'drone';
@@ -263,14 +260,9 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       ctx.drawImage(droneHeadingMarker(online, selected), -size / 2, -size / 2, size, size);
       ctx.restore();
     } else {
-      ctx.save();
-      ctx.globalAlpha = 0.27;
-      this.dot(ctx, pixel, color, 14);
-      ctx.restore();
+      this.dot(ctx, pixel, color + '44', 14);
       if (selected) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke(path); }
-      if (markerColor) {
-        this.dot(ctx, pixel, markerColor, 6);
-      } else if (this.target.complete && this.target.naturalWidth) {
+      if (this.target.complete && this.target.naturalWidth) {
         ctx.drawImage(this.target, x - size / 2, y - size / 2, size, size);
       } else this.dot(ctx, pixel, color, 5);
     }

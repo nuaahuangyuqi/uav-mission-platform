@@ -1,8 +1,0 @@
-id: warehouse_security_monitor
-name: 仓库视觉与低电监控
-version: "1.0.0"
-category: monitor
-entry_point: plugin:WarehouseSecurityMonitor
-supported_modes: [indoor]
-author: UMP
-description: 更新红蓝球的地图标注并报告低电量。

@@ -34,7 +34,6 @@
 | M22 | 系统总配置与分阶段超时 | `DONE` | 2026-11-30 | 15 项通过，启动预览显示后端配置路径 |
 | PyBullet 相机异常退出修复 | 可见外环自交与单帧异常隔离 | `DONE` | 2026-11-30 | 19 项回归通过，1,667 个归档机位重算通过，六机 GUI 复跑越过原退出点 |
 | 在线重规划冲突修复 | 区分执行图状态与微步进度 | `DONE` | 2026-11-30 | 30 项调度、API 与异构规划用例通过 |
-| M23 | 十机仓库定时巡检与红蓝球视觉标注 | `IN_PROGRESS` | — | 十机无头巡检及返航通过，原请求的自主追随及驱离未实现 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -157,9 +156,6 @@
 | `launch.yaml`、`scripts/launch.py`、`docs/SYSTEM_CONFIG.md` | 将配置文件路径传给后端，记录字段、覆盖顺序和任务排障入口 |
 | `pybullet_sim/{camera_visibility,camera}.py` | 用射线端点凸包构造可见条带，再裁去障碍阴影。外环计算失败时记录光心和朝向，RGB-D 帧、深度覆盖格及目标包仍沿原管线发布 |
 | `core/scheduler.py`、`api/ws_stream.py` | 执行图节点状态及结构变化推进图版本。微步推进独立通知 WS 刷新，并按补丁涉及的飞机及任务项校验续飞断点 |
-| `warehouse_security_80x80.json`、`pybullet_sim/persons.py`、`camera.py` | 140×140 米围栏内的 80×80 米仓库、12 组货架和四座门。红蓝球按种子生成并在过道漫游。相机从 RGB 与深度提取同帧多个观测 |
-| `plugins/{tasks/warehouse_security_patrol,planners/warehouse_security_planner,monitors/warehouse_security_monitor}/` | 任务插件按逻辑时长判定巡检结束，规划器按机分区并在截止／低电时生成返航补丁，监控器仅从视觉包更新红蓝标注并报告低电 |
-| `interfaces/task_plugin.py`、`core/scheduler.py`、`frontend/src/map/` | 通用目标事件可由任务插件选择触发重规划。两个地图引擎从目标属性读取颜色、状态和更新后的位姿 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
@@ -382,16 +378,8 @@ npm run dev
 - 直接构造 `PlanScheduler(..., plan_timeout=None, replan_timeout=None, cancel_timeout=3.0)` 时，未提供的阶段预算回退到 `algorithm_timeout`，默认 5 秒。`WorldStore(..., heartbeat_timeout=3.0)` 和 `EventBus(..., debounce_seconds=1.0)` 使用逻辑秒。`PluginRegistry.scan(..., http_timeout_resolver=None)` 沿用清单超时。
 - `PlanScheduler.graph_version` 是补丁比对的执行图版本。`graph_stream_revision` 返回 `(graph_version, microstep_revision)`，供 `/ws/missions/{run_id}` 判断是否发送新的 `plan_graph`，其消息结构沿用当前 Wire。重试耗尽时发布含原事件 ID 和原因的 `PATCH_REJECTED`，任务继续当前有效计划。
 
-### M23 仓库巡检入口
-
-- 运行 `./scripts/launch.py --preset warehouse_security_10uav`，默认端口 9200／8000／5173。导入仿真地图后，在控制台导入 `simulators/pybullet_multirotor_sim/scenes/warehouse_security_10uav_80x80.preset.json`。参与机群为 `guard_1` 至 `guard_10`，各挂 RGB-D 相机。
-- `launch.yaml` 的仓库预设把 `friendly_count`、`intruder_count`、`person_seed`、`friendly_speed`、`intruder_speed` 透传到仿真 CLI。省略参数时取场景的 `persons` 默认值。漫游状态只在仿真进程内。
-- `vision_detection` 支持 `blue_ball` 和 `red_ball`，包中的 `frame_timestamp` 是相机采样时刻。仓库监控器用 `KBDelta.upsert_targets` 更新标注和属性。控制台预设关闭通用监控器的目标写入，避免重复标注。启动预设的 `camera_coverage: false` 透传为 `--no-camera-coverage`，十路相机只上报视觉目标，可以改回 `true` 以启用地面覆盖。
-- `TaskPlugin.goal_triggers_replan: ClassVar[bool] = False` 可在具体任务中设为 `True`。有限任务初次达成时，已有 `GOAL_ACHIEVED` 事件会进入规划器。仓库任务默认 180 逻辑秒，规划补丁清除活动巡检回环并串联 `RTL → LAND`，两色视觉观测均不触发重规划。
-
 ## 4. 解耦与红线合规自检
 
-- [x] M23 对 68 个生产 Python 文件和前端插件 ID 执行静态扫描，双向跨层导入、后端导入具体插件、直接墙钟及常见 Pydantic v1 写法均零命中。巡区、相机观测和球体运动采用米制 ENU／AGL。漫游按仿真 tick 推进，任务截止用 `kb.elapsed_sec`。监控读取快照并返回 `KBDelta`，前端配置继续走动态 Schema，两个地图引擎仅读取通用标注属性。
 - [x] 相机异常退出修复位于独立仿真器，几何仍使用米制 ENU（红线 1、3）。接口、控制 tick、后端注册和知识库增量沿用原入口，前端继续使用动态 Schema（红线 2、4、5、6）。Pydantic v2 模型和依赖清单沿用当前版本。
 - [x] 重规划冲突修复只使用通用执行图、调度状态和 WS 流。生产文件 AST 检查无跨层、具体插件导入、直接墙钟和 Pydantic v1 导入（红线 1、2、4）。坐标、知识库增量和动态 Schema 沿用原入口（红线 3、5、6）。
 
@@ -433,9 +421,6 @@ npm run dev
 
 ## 5. 实跑测试与客观验收记录
 
-- M23 在 Conda `ump` 中运行 `UMP_DB_PATH=:memory: pytest backend/tests/test_m23_warehouse_security.py backend/tests/test_kernel_hardening.py backend/tests/test_launch_config.py simulators/pybullet_multirotor_sim/tests/test_warehouse_security.py simulators/pybullet_multirotor_sim/tests/test_cargo_delivery.py -q`，最终 `22 passed, 10 warnings in 1.75s`。警告为 Gymnasium 浮点精度提示。验证十机规划低于 1 秒、图合法、模拟人物避障及重建不重置、单帧四目标且不带人员真值 ID、两色入库与区外过滤、巡检回环取消和逻辑时钟下到点完成。
-- `./scripts/launch.py --preset warehouse_security_10uav --dry-run` 核对十机、相机载荷、初位、1.5 Hz、关闭覆盖及五个人员参数。前端 `npx tsc --noEmit && npm run build` 通过，Vite 耗时 1.15 秒，有主包超过 500 kB 的提示。两种地图引擎的验证止于构建，未跑浏览器交互。
-- 独立 DIRECT PyBullet 与 FastAPI 用临时端口、内存数据库运行十机预设，巡检时长设为 25 逻辑秒。首轮开启地面覆盖计算，返航补丁已提交，随后两机遥测心跳超时，任务中止。仓库预设关闭地面覆盖后，用 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python /tmp/ump-m23-smoke.H3dQBo` 复测，任务 `COMPLETED`，十机落地 `IDLE`，零离线事件。截止时地图已记录红、蓝各三球，初始规划 5.50 毫秒，返航补丁 0.92 毫秒。此联调不含默认 180 秒全时长或原生 GUI。
 - 05:10 归档 `63cfa3a87a0e481a9aa8e7b54daa999b` 中，第一处目标的投放已由 `carrier_2` 确认成功。第二处目标事件 `a56dd595c1c2404c8a27c2d02bebfbb1` 的补丁涉及 `scout_3` 和 `carrier_1`，三次分别从版本 93、95、96 求解，提交时图为 95、96、97。第一次冲突时 `carrier_2` 完成节点并开始返航，第二次冲突仅是无关的 `scout_1` 完成微步，第三次冲突是 `scout_3` 完成微步。补丁均未提交，现场只读查询确认 `carrier_1` 地面待命。现场任务仍用原后端运行，修复验收使用隔离测试。
 - `UMP_DB_PATH=:memory: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_scheduler.py backend/tests/test_kernel_hardening.py backend/tests/test_api_m3.py backend/tests/test_m22_system_config.py -q` 得 `25 passed, 1 warning in 4.22s`。覆盖无关微步并发提交、相关微步刷新断点、节点终态变化重算、两次重试耗尽后发布拒绝和保留原图。警告为既有 Starlette TestClient 依赖弃用提示。相同环境运行 `pytest backend/tests/test_m17_recon_confirm_delivery.py -q` 得 `5 passed in 5.82s`，覆盖异构计划、跨机依赖和任务移交。未重新发射整场 GUI 任务。
 
@@ -586,8 +571,6 @@ npm run dev
 
 ## 6. 实现决策说明与下一阶段衔接提示
 
-- M23 用 `persons.py` 的 0.5 米四邻接网格为球体规划漫游，场景 JSON 控制障碍和漫游区，人数、速度和种子在启动预设修改。平台巡检高度、时长和速度在任务表单修改，分区净空、扫线间距及机间错层在规划器配置及实现中调整。
-- 每机分区先按面积切两排，再在各排等面积切列，各区内缩 0.75 米留出相邻巡检间隔。错层高度用于进出场，巡检共用 4.2 米 AGL。地面运动与视觉标注没有向执行图发出指令的链路。
 - 重规划仍按原规则严格验证图版本，丢弃过期补丁且最多重算两次。微步进度以调度器在求解前保存的 `completed_steps` 比对补丁触及的飞机和共享任务项。无关运行节点推进微步时，提交从最新执行图生成候选图，保留该节点进度。WS 使用独立的微步序号推送原有进度字段。
 - 相机外环参数在 `camera_visibility.py` 的 `FOOTPRINT_RAYS`。条带由相邻射线上两段可见区间的四个端点取凸包，剔除零面积结果，合并后再与真实可见区域求交，避免端点舍入误差制造自交和跨墙填充。单帧错误日志含 `eye`、`forward` 供复放。慢帧排查分别量取 Bullet 渲染与外环计算，当前变更聚焦相机几何造成的进程退出。
 

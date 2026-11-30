@@ -16,7 +16,7 @@ from gym_pybullet_drones.utils.enums import DroneModel
 from .camera import HEIGHT, WIDTH, Camera
 from .flight import DT, Fleet, parse_drone_payloads
 from .gui import GuiControls
-from .scene import PersonConfig, Scene, load_scene
+from .scene import Scene, load_scene
 from .service import DEFAULT_PREVIEW_HZ, Simulation, create_app
 
 logger = logging.getLogger(__package__)
@@ -27,7 +27,6 @@ def run(
     drone_model: DroneModel, pitch: float, camera_width: int, camera_height: int, camera_hz: float, preview_hz: float,
     drone_payloads: dict[str, list[str]] | None = None,
     initial_positions: dict[str, list[float]] | None = None,
-    camera_coverage: bool = True,
 ) -> None:
     stopped = Event()
 
@@ -43,10 +42,7 @@ def run(
         drone_payloads=drone_payloads, initial_positions=initial_positions,
     )
     try:
-        camera = Camera(
-            pitch, width=camera_width, height=camera_height, gui=gui, obstacles=scene.obstacles,
-            coverage=camera_coverage,
-        )
+        camera = Camera(pitch, width=camera_width, height=camera_height, gui=gui, obstacles=scene.obstacles)
         simulation = Simulation(fleet, camera, camera_hz=camera_hz, preview_hz=preview_hz)
         controls = GuiControls() if gui else None
         app = create_app(simulation, scene.export_map())
@@ -87,16 +83,10 @@ def main() -> None:
     parser.add_argument("--drone-payloads", default="{}", help="无人机 ID 到载荷列表的 JSON 对象")
     parser.add_argument("--drone-model", choices=("cf2x", "cf2p"), default="cf2x")
     parser.add_argument("--scene", type=Path)
-    parser.add_argument("--friendly-count", type=int, help="蓝球数量，默认读取场景")
-    parser.add_argument("--intruder-count", type=int, help="红球数量，默认读取场景")
-    parser.add_argument("--person-seed", type=int, help="漫游随机种子，默认读取场景")
-    parser.add_argument("--friendly-speed", type=float, help="蓝球漫游速度（米/秒），默认读取场景")
-    parser.add_argument("--intruder-speed", type=float, help="红球漫游速度（米/秒），默认读取场景")
     parser.add_argument("--camera-pitch-deg", type=float, default=45.0)
     parser.add_argument("--camera-width", type=int, default=WIDTH)
     parser.add_argument("--camera-height", type=int, default=HEIGHT)
     parser.add_argument("--camera-hz", type=float, help="每架相机的后台观测频率，GUI 默认 2 Hz，无头默认 3 Hz")
-    parser.add_argument("--no-camera-coverage", action="store_true", help="关闭覆盖格和可见外环计算，保留视觉检测")
     parser.add_argument("--preview-hz", type=float, default=DEFAULT_PREVIEW_HZ, help="按需相机预览的刷新频率，默认 %(default)g Hz")
     parser.add_argument("--export-map", type=Path, help="导出 ENU 地图后退出")
     args = parser.parse_args()
@@ -123,12 +113,6 @@ def main() -> None:
         if not isinstance(initial_positions, dict):
             raise ValueError("--initial-positions 须为 JSON 对象")
         scene = load_scene(args.scene)
-        person_fields = ("friendly_count", "intruder_count", "person_seed", "friendly_speed", "intruder_speed")
-        person_overrides = {name: getattr(args, name) for name in person_fields if getattr(args, name) is not None}
-        if person_overrides:
-            if scene.persons is None:
-                raise ValueError("只有定义了人员漫游区的场景可覆盖人员参数")
-            scene.persons = PersonConfig.model_validate({**scene.persons.model_dump(), **person_overrides})
         if args.export_map is not None:
             args.export_map.write_text(json.dumps(scene.export_map(), ensure_ascii=False, indent=2) + "\n",
                                        encoding="utf-8")
@@ -139,7 +123,6 @@ def main() -> None:
             drone_model=DroneModel(args.drone_model), pitch=args.camera_pitch_deg,
             camera_width=args.camera_width, camera_height=args.camera_height, camera_hz=camera_hz,
             preview_hz=args.preview_hz, drone_payloads=drone_payloads, initial_positions=initial_positions,
-            camera_coverage=not args.no_camera_coverage,
         )
     except (ValueError, OSError) as exc:
         logger.error("PyBullet 启动或运行失败", exc_info=True)

@@ -1,9 +1,0 @@
-id: warehouse_security_planner
-name: 仓库分区巡检规划器
-version: "1.0.0"
-category: planner
-entry_point: plugin:WarehouseSecurityPlanner
-supported_modes: [indoor]
-supported_tasks: [warehouse_security_patrol]
-author: UMP
-description: 为参与机群分配独立巡检区，并在定时或低电事件后安排返航。

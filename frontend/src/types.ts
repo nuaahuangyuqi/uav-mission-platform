@@ -57,7 +57,6 @@ export type RecoveryAction = 'standby' | 'RTL';
 export type Target = {
   target_id: string; label: string; pose: PointENU; confirmed: boolean; confidence: number;
   discovered_by: string; timestamp: number;
-  attributes?: Record<string, unknown>;
 };
 export type World = {
   timestamp: number; elapsed_sec: number; drones: Record<string, Drone>; targets: Record<string, Target>;
