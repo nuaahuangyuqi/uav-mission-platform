@@ -1,0 +1,8 @@
+id: warehouse_security_patrol
+name: 仓库定时巡检
+version: "1.0.0"
+category: task
+entry_point: plugin:WarehouseSecurityPatrol
+supported_modes: [indoor]
+author: UMP
+description: 在指定区域循环巡检，达到巡检时长后返航。

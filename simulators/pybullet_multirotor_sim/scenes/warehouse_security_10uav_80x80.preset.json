@@ -1,0 +1,60 @@
+{
+  "name": "M23 十机仓库定时巡检（80×80 米）",
+  "setup": {
+    "drone_ids": [
+      "guard_1",
+      "guard_2",
+      "guard_3",
+      "guard_4",
+      "guard_5",
+      "guard_6",
+      "guard_7",
+      "guard_8",
+      "guard_9",
+      "guard_10"
+    ],
+    "task_plugin_id": "warehouse_security_patrol",
+    "task_config": {
+      "warehouse_polygon": [
+        [
+          -40,
+          -40
+        ],
+        [
+          40,
+          -40
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          -40,
+          40
+        ]
+      ],
+      "patrol_altitude": 4.2,
+      "patrol_duration_sec": 180,
+      "patrol_speed": 3.5,
+      "required_payloads": [
+        "rgbd_camera"
+      ]
+    },
+    "planner_plugin_id": "warehouse_security_planner",
+    "planner_config": {},
+    "monitors": [
+      {
+        "plugin_id": "warehouse_security_monitor",
+        "config": {}
+      },
+      {
+        "plugin_id": "virtual_target_and_battery",
+        "config": {
+          "enable_rgbd": false,
+          "low_battery_pct": 0
+        }
+      }
+    ],
+    "items": []
+  }
+}

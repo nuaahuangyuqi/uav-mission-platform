@@ -7,21 +7,15 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M21_L1_SEARCH_DELIVERY_OPTIMIZATION`（异构搜投调度 L1 效率优化：消除重复搜索 + 全场联合补看 + 查证投送流水线并行 + 2.5D 高位跨障转场）
-* **当前子状态**：`FIX_REQUIRED`（`M21_FIX1_ISSUED`：2026-11-30 独立验收发现 `planner.plan()` 耗时 `5.32s` 超过测试 4.0s 门禁与内核 5.0s 算法超时红线，已输出最小返工指令）
-* **独立验收实测结论**：
-  - 红线扫描（跨层 import / `time.time()` / Pydantic v1）Python 源码零命中；改动严格限定在 M21 范围；64×64 m 四机扫描航程缩短 36.28%；
-  - `pytest backend/tests/test_m9_fov_search_and_camera_ui.py backend/tests/test_m15_cargo_search_delivery.py backend/tests/test_m17_recon_confirm_delivery.py -q`：`2 failed, 16 passed (143.69s)`；
-  - M15 失败用例单独复跑通过（`1 passed in 19.63s`，属仿真瞬态断开）；
-  - **【阻塞缺陷 #1】**：`test_m17_heterogeneous_plan_validation_and_static_relooks` 失败（`backend/tests/test_m17_recon_confirm_delivery.py:101`，`5.32s >= 4.0s`）。`cProfile` 实测根因：`choose_best_sweep_options()`（`fov_search.py:134`）对每机枚举 8 组合并调用 8 次全量 A* `sweep_route()`（叠加后续重复调用共 40 次 `sweep_route`、231 次网格 A*、18.3 万次未 prepare 的 Shapely 几何判交），占总耗时 80%+。
-* **并行项备忘**：
-  - `M20_REPLAY_FILE_SAVE_LOAD`（前端单文件回看导出/离线回放，待独立验收）；
-  - `M22_SYSTEM_CONFIG`（系统总配置 `ump.yaml` + `core/config.py` + 分离式 `plan/replan` 与按规划器覆盖超时 + `docs/SYSTEM_CONFIG.md`，已输出 Codex 指令，建议在 `M21_FIX1` 之后顺序执行）。
-* **M21_FIX1 返工要求**：
-  1. `fov_search.py`：`choose_best_sweep_options()` 先用纯 1D 线段裁剪 + 障碍绕行惩罚系数快速评估 8 组合排序，再仅对最优可行组合执行 1 次真实 `sweep_route()` 校验（替代 8 次全量 A*）；
-  2. `routing.py`：`flight_space()` 中对 `fence` 与 `blocked` 调用 `shapely.prepare(...)` 加速 A* 判交；
-  3. `recon_confirm_delivery_planner/plugin.py`：`plan()` 中避免对同一扫描节点重复调用 `sweep_route()`；
-  4. 复跑 `test_m17_recon_confirm_delivery.py` 与 `test_m9_fov_search_and_camera_ui.py` 验证 `plan()` 耗时压至 `< 1.5s` 且全部通过，并更新 `docs/HANDOFF.md`。
+* **当前所处阶段**：`M23_WAREHOUSE_SECURITY_PATROL`（80×80m 仓库十机动态安保巡检 + 纯视觉红蓝双色球敌我识别 + 原生伴飞驱离 + 定时软收尾）
+* **当前子状态**：`M23_PROMPT_ISSUED`（2026-11-30 已完成需求细化与合理性分析，并下发完整 Codex 实施指令）
+* **本次下发核心目标与待查验收重点**：
+  1. **PyBullet 仿真与启动器**：新增 `warehouse_security_80x80.json`（140×140m 围栏 / 80×80m 仓库 / 2.0~2.2m 中性色货架与四向大门）、开局一次刷新+过道 2D 寻路移动的红/蓝双色球（默认各 3 个，可由 `launch.yaml` 及 CLI 调节 `friendly_count` / `intruder_count` / `person_seed` / 速度）、多连通域红蓝视觉检测、`security_deterrent` 载荷与原生 `EXPEL_INTRUDER` 伴飞驱离状态机、`warehouse_security_10uav`（10 机 + `camera_hz: 1.5`）预设；
+  2. **平台插件层（零内核业务耦合）**：新增 `warehouse_security_patrol`（任务，定时 `evaluate_goal`）、`warehouse_security_monitor`（纯视觉无 ID 动态最近邻关联 + 蓝球静默更新 + 红球去重/区外过滤/触发驱离 + 软收尾与宽限超时触发）、`warehouse_security_planner`（10 机分区循环巡逻 + `EXPEL_INTRUDER` 择优抢占/排队/断点续巡 + 定时软收尾 `RTL→LAND`）；
+  3. **前端通用标注（零插件硬编码）**：`CesiumMapEngine` 与 `FlatEnuCanvasEngine` 支持读取 `DiscoveredTarget.attributes` 通用样式字段（`marker_color` / `status_text`）区分蓝球友方、红球在区/驱离中、已驱离留痕，同时支持移动位置实时刷新；
+  4. **验收红线与必跑测试**：6 条红线静态零命中、`simulators` 人员移动/红蓝检测/`EXPEL_INTRUDER` 专项单测、`backend` 定时软收尾/蓝球不触发/红球驱离与多机不重复派单专项单测、`launch.py --dry-run` 校验 `warehouse_security_10uav` 预设、前端 `tsc --noEmit` + Vite 构建通过。
+* **历史并行项备忘**：
+  - `M20_REPLAY_FILE_SAVE_LOAD`、`M21_FIX1`、`M22_SYSTEM_CONFIG` 在 `HANDOFF.md` 均已报 `DONE`（待有空时顺带做一次回归抽检）。
 
 ---
 

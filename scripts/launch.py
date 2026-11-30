@@ -191,6 +191,11 @@ def build_simulator_spec(cfg: dict[str, Any], python_bin: str, args: argparse.Na
                 cmd.append("--gui-shadows")
         if merged.get("camera_hz") is not None:
             cmd += ["--camera-hz", str(merged["camera_hz"])]
+        if merged.get("camera_coverage") is False:
+            cmd.append("--no-camera-coverage")
+        for name in ("friendly_count", "intruder_count", "person_seed", "friendly_speed", "intruder_speed"):
+            if merged.get(name) is not None:
+                cmd += ["--" + name.replace("_", "-"), str(merged[name])]
         if "initial_positions" in merged:
             initial_positions = merged["initial_positions"]
             if not isinstance(initial_positions, dict):

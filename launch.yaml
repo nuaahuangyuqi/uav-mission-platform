@@ -133,6 +133,39 @@ simulator:
           scout_4: [40, 20, 0]
           carrier_1: [-4, -40, 0]
           carrier_2: [4, -40, 0]
+      warehouse_security_10uav:
+        description: 80×80m 仓库十机定时巡检与红蓝球视觉标注
+        scene: simulators/pybullet_multirotor_sim/scenes/warehouse_security_80x80.json
+        drones: [guard_1, guard_2, guard_3, guard_4, guard_5, guard_6, guard_7, guard_8, guard_9, guard_10]
+        camera_hz: 1.5
+        camera_coverage: false
+        friendly_count: 3
+        intruder_count: 3
+        person_seed: 42
+        friendly_speed: 0.7
+        intruder_speed: 0.7
+        drone_payloads:
+          guard_1: [rgbd_camera]
+          guard_2: [rgbd_camera]
+          guard_3: [rgbd_camera]
+          guard_4: [rgbd_camera]
+          guard_5: [rgbd_camera]
+          guard_6: [rgbd_camera]
+          guard_7: [rgbd_camera]
+          guard_8: [rgbd_camera]
+          guard_9: [rgbd_camera]
+          guard_10: [rgbd_camera]
+        initial_positions:
+          guard_1: [-32, -49, 0]
+          guard_2: [-16, -51, 0]
+          guard_3: [0, -49, 0]
+          guard_4: [16, -51, 0]
+          guard_5: [32, -49, 0]
+          guard_6: [-32, 51, 0]
+          guard_7: [-16, 49, 0]
+          guard_8: [0, 51, 0]
+          guard_9: [16, 49, 0]
+          guard_10: [32, 51, 0]
 
 # ------------------------------------------------------------
 # 3. 后端服务配置（FastAPI / Uvicorn）
