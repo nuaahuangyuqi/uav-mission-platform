@@ -344,7 +344,6 @@ class PlanScheduler:
             self._goal_announced = True
             await self.event_bus.publish(self._event(
                 "GOAL_ACHIEVED", "scheduler", {"progress": progress, "details": details},
-                replan=self.task_plugin.goal_triggers_replan,
             ))
         return achieved
 

@@ -7,15 +7,14 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M23_WAREHOUSE_SECURITY_PATROL`（80×80m 仓库十机动态安保巡检 + 纯视觉红蓝双色球敌我识别 + 原生伴飞驱离 + 定时软收尾）
-* **当前子状态**：`M23_PROMPT_ISSUED`（2026-11-30 已完成需求细化与合理性分析，并下发完整 Codex 实施指令）
-* **本次下发核心目标与待查验收重点**：
-  1. **PyBullet 仿真与启动器**：新增 `warehouse_security_80x80.json`（140×140m 围栏 / 80×80m 仓库 / 2.0~2.2m 中性色货架与四向大门）、开局一次刷新+过道 2D 寻路移动的红/蓝双色球（默认各 3 个，可由 `launch.yaml` 及 CLI 调节 `friendly_count` / `intruder_count` / `person_seed` / 速度）、多连通域红蓝视觉检测、`security_deterrent` 载荷与原生 `EXPEL_INTRUDER` 伴飞驱离状态机、`warehouse_security_10uav`（10 机 + `camera_hz: 1.5`）预设；
-  2. **平台插件层（零内核业务耦合）**：新增 `warehouse_security_patrol`（任务，定时 `evaluate_goal`）、`warehouse_security_monitor`（纯视觉无 ID 动态最近邻关联 + 蓝球静默更新 + 红球去重/区外过滤/触发驱离 + 软收尾与宽限超时触发）、`warehouse_security_planner`（10 机分区循环巡逻 + `EXPEL_INTRUDER` 择优抢占/排队/断点续巡 + 定时软收尾 `RTL→LAND`）；
-  3. **前端通用标注（零插件硬编码）**：`CesiumMapEngine` 与 `FlatEnuCanvasEngine` 支持读取 `DiscoveredTarget.attributes` 通用样式字段（`marker_color` / `status_text`）区分蓝球友方、红球在区/驱离中、已驱离留痕，同时支持移动位置实时刷新；
-  4. **验收红线与必跑测试**：6 条红线静态零命中、`simulators` 人员移动/红蓝检测/`EXPEL_INTRUDER` 专项单测、`backend` 定时软收尾/蓝球不触发/红球驱离与多机不重复派单专项单测、`launch.py --dry-run` 校验 `warehouse_security_10uav` 预设、前端 `tsc --noEmit` + Vite 构建通过。
-* **历史并行项备忘**：
-  - `M20_REPLAY_FILE_SAVE_LOAD`、`M21_FIX1`、`M22_SYSTEM_CONFIG` 在 `HANDOFF.md` 均已报 `DONE`（待有空时顺带做一次回归抽检）。
+* **当前所处阶段**：`M23_CLEANUP`（用户取消仓库十机动态巡检场景，彻底清除 M23 相关全部改动并还原至 `f2b5353` 干净基线）
+* **当前子状态**：`M23_CLEANUP_PROMPT_ISSUED`（2026-11-30 已向用户输出精确文件级清理 Codex 指令，保护 `UMP_架构与插件生态介绍.pptx` 与 `docs/ORCHESTRATOR_MEMORY.md` 不受影响）
+* **待查验收重点**：
+  1. 8 个 M23 新增文件/目录已彻底删除，16 个被 M23 修改的文件已完整还原至 `f2b5353`（`git diff f2b5353 -- backend plugins frontend simulators launch.yaml scripts docs/HANDOFF.md` 为空）；
+  2. `UMP_架构与插件生态介绍.pptx` 保持完好；
+  3. 最小回归检查通过：`pytest backend/tests/test_launch_config.py backend/tests/test_scheduler.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`、`./scripts/launch.py --dry-run`、前端 `npx tsc --noEmit && npm run build`。
+* **历史基线备忘**：
+  - `f2b5353` 为已稳定基线（含 M1～M22 + PyBullet 相机异常退出修复 + 在线重规划冲突修复）。
 
 ---
 
