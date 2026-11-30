@@ -32,6 +32,8 @@
 | M21 | 异构搜索与物资投送调度 L1 效率优化 | `DONE` | 2026-11-30 | 四机扫描航程缩短 36.28%，定向回归 18 项通过 |
 | M21_FIX1 | 缩短异构搜投初始规划耗时 | `DONE` | 2026-11-30 | `plan()` 实测 0.304 秒，M17／M9 共 9 项通过 |
 | M22 | 系统总配置与分阶段超时 | `DONE` | 2026-11-30 | 15 项通过，启动预览显示后端配置路径 |
+| PyBullet 相机异常退出修复 | 可见外环自交与单帧异常隔离 | `DONE` | 2026-11-30 | 19 项回归通过，1,667 个归档机位重算通过，六机 GUI 复跑越过原退出点 |
+| 在线重规划冲突修复 | 区分执行图状态与微步进度 | `DONE` | 2026-11-30 | 30 项调度、API 与异构规划用例通过 |
 
 ## 2. 本阶段交付清单与架构落点
 
@@ -152,6 +154,8 @@
 | `backend/src/ump/core/{scheduler,world_store,event_bus,registry}.py` | 接收阶段预算、刹停时限、逻辑心跳与防抖阈值。注册 HTTP 规划器时解析客户端时限 |
 | `backend/src/ump/{main,api/missions_api,api/plugins_api}.py` | 后端启动加载配置，任务启动时解析所选规划器预算，API 提供只读配置快照 |
 | `launch.yaml`、`scripts/launch.py`、`docs/SYSTEM_CONFIG.md` | 将配置文件路径传给后端，记录字段、覆盖顺序和任务排障入口 |
+| `pybullet_sim/{camera_visibility,camera}.py` | 用射线端点凸包构造可见条带，再裁去障碍阴影。外环计算失败时记录光心和朝向，RGB-D 帧、深度覆盖格及目标包仍沿原管线发布 |
+| `core/scheduler.py`、`api/ws_stream.py` | 执行图节点状态及结构变化推进图版本。微步推进独立通知 WS 刷新，并按补丁涉及的飞机及任务项校验续飞断点 |
 
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
@@ -242,6 +246,7 @@ npm run dev
 - 地图读取 `GET /world/export_map`，也可在启动前运行 `python -m pybullet_sim --export-map /tmp/pybullet-map.json` 导出后退出。将导出 JSON 交给 `POST /api/maps/import` 后激活，或放进 `UMP_MAPS_DIR`。自定义场景通过 `--scene` 读取，字段与导出格式一致，另有仿真器私有的 `targets: [{x, y, radius?}]`，半径默认 0.3 m。
 - 后端沿用 `UMP_SIM_BASE_URL` 和默认接入方式。默认场景演示可在仿真器调试接口将 `uav_1` 初位设为 `{x: 0, y: -2.8, z: 0, yaw: 1.5708}`，选择单机搜索区 `[[0,-2],[6,-2],[6,0.9],[0,0.9]]`、高度 3 m、行距 1.8 m 和速度 2.8 m/s。任务载荷填 `rgbd_camera`，选择「目标发现与低电监控」，打开「启用 RGB-D 目标发现」并留空虚拟目标。
 - 取图接口为 `GET /drones/{drone_id}/camera/{rgb,depth,info}`。前两项是 JPEG，后者为参数和仿真时间戳。WS 帧在原 Wire 字段旁增加可选 `payload_packets: [{drone_id, packet}]`，检测包用 `type="vision_detection"`、`label`、`pose`、`confidence`、`pixel_area` 上报。
+- `Camera.capture(client, position, yaw, timestamp, *, observe=True)` 返回相机帧和观测包。若单帧的外环叠合抛出 `GEOSException`，该帧的 `camera_coverage.footprint` 为空数组，`ground_points` 仍为遮挡校验后的深度覆盖格。
 - `DronePlugin.bind_payload_handler(handler: PayloadCallback) -> None` 为可选的适配器入口，回调签名为 `async (drone_id: str, packet: dict[str, Any]) -> None`。巡检的 `target_id` 由 `KBDelta.confirm_target_ids` 更新对应目标状态。
 - `MonitorPlugin.default_payload_config(payloads: frozenset[str]) -> BaseModel | None` 可为实际参与机群提供默认载荷监控。内置 RGB-D 默认在地图标出观测，显式选用监控器并打开视觉发现可插入巡检。默认观测的 `requires_inspection=False`，任务可在正常完成搜索后结束。
 - 「服务与连接」的单机按钮使用 `POST /api/drones/{drone_id}/recover` 和 `{action: "standby" | "RTL"}`。恢复待命只更新平台的 `manual_standby`，真实悬停位置保留。返航通过既有 `DronePlugin.emergency_stop("RTL")` 发送。任务执行中继续通过任务的悬停／返航急停按钮下发。
@@ -371,8 +376,12 @@ npm run dev
 - `load_system_config(config_path: str | Path | None = None, *, root: Path | None = None) -> tuple[SystemConfig, Path | None]` 按显式路径、`UMP_CONFIG_PATH`、仓库 `ump.yaml` 的顺序选一份 YAML。环境变量覆盖文件中的平台和全局预算字段。配置手册见 [SYSTEM_CONFIG.md](SYSTEM_CONFIG.md)。
 - `GET /api/config` 返回 `{config_path, config}`。默认平台任务用 15 秒初始规划预算与 5 秒在线重规划预算。`SystemConfig.resolve_planner_timeouts(id)` 返回应用插件覆盖后的两个值，`resolve_http_planner_timeout(id, manifest_timeout_sec)` 解析远端客户端时限。
 - 直接构造 `PlanScheduler(..., plan_timeout=None, replan_timeout=None, cancel_timeout=3.0)` 时，未提供的阶段预算回退到 `algorithm_timeout`，默认 5 秒。`WorldStore(..., heartbeat_timeout=3.0)` 和 `EventBus(..., debounce_seconds=1.0)` 使用逻辑秒。`PluginRegistry.scan(..., http_timeout_resolver=None)` 沿用清单超时。
+- `PlanScheduler.graph_version` 是补丁比对的执行图版本。`graph_stream_revision` 返回 `(graph_version, microstep_revision)`，供 `/ws/missions/{run_id}` 判断是否发送新的 `plan_graph`，其消息结构沿用当前 Wire。重试耗尽时发布含原事件 ID 和原因的 `PATCH_REJECTED`，任务继续当前有效计划。
 
 ## 4. 解耦与红线合规自检
+
+- [x] 相机异常退出修复位于独立仿真器，几何仍使用米制 ENU（红线 1、3）。接口、控制 tick、后端注册和知识库增量沿用原入口，前端继续使用动态 Schema（红线 2、4、5、6）。Pydantic v2 模型和依赖清单沿用当前版本。
+- [x] 重规划冲突修复只使用通用执行图、调度状态和 WS 流。生产文件 AST 检查无跨层、具体插件导入、直接墙钟和 Pydantic v1 导入（红线 1、2、4）。坐标、知识库增量和动态 Schema 沿用原入口（红线 3、5、6）。
 
 - [x] 红线 1：双向静态搜索零命中。测试从临时工作目录启动独立仿真进程，平台适配器只通过 HTTP 和 WebSocket 访问。
 - [x] 红线 2：内核以 ABC 调用插件，具体入口由清单加载。静态搜索未命中具体插件导入。
@@ -411,6 +420,16 @@ npm run dev
 - [x] M22 对 9 个新增或变更的生产 Python 文件做 AST 检查，跨层及具体插件导入、直接墙钟与常用 Pydantic v1 调用零命中。心跳和防抖依旧通过 `ClockProvider`，几何仍在 ENU 层，知识库更新沿用 `KBDelta`，插件表单仍由 Schema 渲染。配置模型用 Pydantic v2 校验。
 
 ## 5. 实跑测试与客观验收记录
+
+- 05:10 归档 `63cfa3a87a0e481a9aa8e7b54daa999b` 中，第一处目标的投放已由 `carrier_2` 确认成功。第二处目标事件 `a56dd595c1c2404c8a27c2d02bebfbb1` 的补丁涉及 `scout_3` 和 `carrier_1`，三次分别从版本 93、95、96 求解，提交时图为 95、96、97。第一次冲突时 `carrier_2` 完成节点并开始返航，第二次冲突仅是无关的 `scout_1` 完成微步，第三次冲突是 `scout_3` 完成微步。补丁均未提交，现场只读查询确认 `carrier_1` 地面待命。现场任务仍用原后端运行，修复验收使用隔离测试。
+- `UMP_DB_PATH=:memory: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_scheduler.py backend/tests/test_kernel_hardening.py backend/tests/test_api_m3.py backend/tests/test_m22_system_config.py -q` 得 `25 passed, 1 warning in 4.22s`。覆盖无关微步并发提交、相关微步刷新断点、节点终态变化重算、两次重试耗尽后发布拒绝和保留原图。警告为既有 Starlette TestClient 依赖弃用提示。相同环境运行 `pytest backend/tests/test_m17_recon_confirm_delivery.py -q` 得 `5 passed in 5.82s`，覆盖异构计划、跨机依赖和任务移交。未重新发射整场 GUI 任务。
+
+- 2026-11-30 05:01:18，`experiments/logs/20261130_045746/simulator.log` 的首次致命异常发生在仿真时间 95.562 秒，调用链为 `Simulation.step → Camera.capture → clip_footprint → union_all`。相邻射线交点几乎重合，拼接的条带发生自交，GEOS 报 `unable to assign free hole to a shell`。进程随后关闭，六路 WS 断开，启动器再关闭后端。退出前还有 0.81–1.03 秒的指令查询排队。
+- 用 `ump` 环境读取归档 `experiments/20261130_045846_2f4f72149bc0432483a65d0ba5364ec2/trajectories.csv`，逐个重算 1,667 个相机机位。旧版在 `scout_4` 的两个机位复现同类拓扑错误。新版通过全部重算，两个复现位姿均返回非空有效外环，其余非空外环也通过有效性检查。
+- `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py simulators/pybullet_multirotor_sim/tests/test_recon_delivery_scene.py -q` 得 `15 passed, 31 warnings in 3.39s`。覆盖两处故障机位、墙体遮挡、空外环时保留深度覆盖和目标观测、首帧和下一帧、控制步进。警告来自 Gymnasium 浮点精度与 Starlette TestClient 依赖弃用提示。
+- `UMP_DB_PATH=:memory: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m9_fov_search_and_camera_ui.py -q` 得 `4 passed in 60.49s`，覆盖遮挡后的外环与地面格、平台转发相机图像和完整单机覆盖任务。四个变更 Python 文件通过 AST 检查，跨层导入、直接墙钟与 Pydantic v1 导入零命中。
+- 用 `ump` 执行临时脚本 `/tmp/ump-camera-repair.LI8DXJ/replay_gui.py gui fixed --seconds 330`，以临时端口、内存数据库和单个任务 WS 订阅复跑原六机 GUI 任务。取到仿真时间 105.104 秒的新相机帧时，任务仍为 `EXECUTING`，已越过原 95.562 秒的退出点。仿真器共返回 112 次指令启动 HTTP 200，无慢调用告警与物理主循环异常。机群 HTTP 探针 96 次均为 200，最长 178 毫秒。测试主动收尾，4 架在空机的 HOVER 均确认。本次未等待整场任务终态，亦未接入浏览器预览。原始日志位于 `/tmp/ump-camera-repair.LI8DXJ/fixed/`。
+- 改前同场景 12 秒原生 GUI 分段采样显示，单次 OpenGL 相机读回中位约 39 毫秒，整个地面覆盖计算中位约 4.4 毫秒。前者超过 48 Hz 的单步预算。修复后的六机 GUI 复跑仍低于实时速度，约 148 秒真实时间推进了 104 秒仿真时间。
 
 - M22 在仓库根运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m22_system_config.py backend/tests/test_scheduler.py backend/tests/test_m11_engineering_hardening.py -q && ./scripts/launch.py --dry-run`。结果为 `15 passed, 1 warning in 1.46s`，警告来自 Starlette TestClient 对 httpx 的弃用提示。预览输出包含仓库 `ump.yaml` 的绝对 `UMP_CONFIG_PATH`。测试覆盖配置优先级、非法 YAML、HTTP 预算解析及注册、慢初始规划成功与在线重规划超时拒绝、任务快照和配置查询。启动器验收止于预览。
 - M21_FIX1 运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m17_recon_confirm_delivery.py backend/tests/test_m9_fov_search_and_camera_ui.py -q`。临时 pytest 插件读取原 M17 计时点，并校验用时小于 1.5 秒。首轮 `plan()` 为 0.315 秒，结果为 `1 failed, 8 passed in 63.36s`。几何代价排序改变了起扫顺序，预设现在生成 1 个联合补看点。更新 M17 的场景断言后，用同一命令得 `9 passed in 63.06s`，`plan()` 实测 0.304 秒。M9 原有用例通过，M21 四机扫描航程仍通过缩短至少 30% 的验收。
@@ -551,6 +570,9 @@ npm run dev
 - 回放档案在 `frontend/` 实跑 `npx tsc --noEmit`、`npm run build`、`node scripts/check-timeline.mjs` 均退出 0。Vite 构建耗时 1.63 秒，主 JS 614.54 kB，保留既有 500 kB 体积提示。脚本验证 JSON 往返、三个共享池去重与引用还原、覆盖格换池、轨迹裁剪偏移、201 条事件与场地元数据保留、离线末帧钳位、错误版本、空帧、越界索引和损坏的障碍物坐标。浏览器交互与仿真联调未纳入本轮验收。
 
 ## 6. 实现决策说明与下一阶段衔接提示
+
+- 重规划仍按原规则严格验证图版本，丢弃过期补丁且最多重算两次。微步进度以调度器在求解前保存的 `completed_steps` 比对补丁触及的飞机和共享任务项。无关运行节点推进微步时，提交从最新执行图生成候选图，保留该节点进度。WS 使用独立的微步序号推送原有进度字段。
+- 相机外环参数在 `camera_visibility.py` 的 `FOOTPRINT_RAYS`。条带由相邻射线上两段可见区间的四个端点取凸包，剔除零面积结果，合并后再与真实可见区域求交，避免端点舍入误差制造自交和跨墙填充。单帧错误日志含 `eye`、`forward` 供复放。慢帧排查分别量取 Bullet 渲染与外环计算，当前变更聚焦相机几何造成的进程退出。
 
 - M22 在后端启动时加载一次系统配置。按需修改 `scheduler.planner_timeouts` 或 `world` 后重启后端。算法和刹停预算按真实时间计，巡检、心跳与防抖按逻辑时间计。某插件有阶段覆盖且未显式指定 HTTP 时限时，默认的客户端时限至少覆盖两个阶段预算中的较大值。任务预算写入现有 `experiments/<YYYYMMDD_HHMMSS>_<run_id>/config_snapshot.json` 的 `config` 对象。
 - M21_FIX1 的 `_sweep_legs()` 只做几何裁剪、回退和收口。被障碍阻断的扫描段间转场以直线距离乘 1.35 估算，候选按该估算排序。完整 `sweep_route()` 仍逐段规划实际转场，首个可行候选通过后即采用。

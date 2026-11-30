@@ -38,7 +38,7 @@ async def mission_stream(socket: WebSocket, run_id: str) -> None:
     async def send(kind: str, data: dict[str, Any]) -> None:
         await socket.send_json({"type": kind, "timestamp": platform.clock.now(), "data": data})
 
-    version: int | None = None
+    graph_revision: tuple[int | None, int] | None = None
     log_key = None
     scheduler = run.scheduler
     with platform.bus.subscribe() as events:
@@ -48,8 +48,9 @@ async def mission_stream(socket: WebSocket, run_id: str) -> None:
             while True:
                 world = await scheduler.world_store.snapshot()
                 await send("world_snapshot", world.model_dump(mode="json"))
-                if scheduler.graph_version != version and (graph := scheduler.active_graph) is not None:
-                    version = graph.version
+                revision = scheduler.graph_stream_revision
+                if revision != graph_revision and (graph := scheduler.active_graph) is not None:
+                    graph_revision = revision
                     await send("plan_graph", graph.model_dump(mode="json") | {"waypoints": _waypoints(run, graph, world)})
                 current_key = (scheduler.state, scheduler.failure_reason, run.task.done())
                 if current_key != log_key:

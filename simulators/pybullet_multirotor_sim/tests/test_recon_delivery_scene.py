@@ -1,7 +1,10 @@
 from pathlib import Path
 
 import pybullet as p
+import pytest
+from shapely.geometry import Polygon
 
+from pybullet_sim.camera import Camera
 from pybullet_sim.flight import Fleet
 from pybullet_sim.gui import GuiControls
 from pybullet_sim.scene import load_scene
@@ -24,6 +27,26 @@ INITIAL_POSITIONS = {
     "carrier_1": (-4.0, -40.0, 0.0),
     "carrier_2": (4.0, -40.0, 0.0),
 }
+
+
+@pytest.mark.parametrize(("position", "yaw"), [
+    ((5.159245186081623, 7.266802827347139, 4.0010039543506775), -2.5617619047952815),
+    ((6.211039605158968, 7.939201269973238, 4.000511301301548), -2.5515798031302697),
+])
+def test_camera_footprint_at_recorded_failure_poses(
+    position: tuple[float, float, float], yaw: float,
+) -> None:
+    scene = load_scene(SCENE_PATH)
+    fleet = Fleet(scene, ["scout_4"])
+    camera = Camera(45, obstacles=scene.obstacles)
+    try:
+        assert fleet.client is not None
+        x, y, z = position
+        _, packets = camera.capture(fleet.client, (x, y, z + fleet.ground_offset), yaw, 0)
+        footprint = Polygon(packets[0]["footprint"])
+        assert footprint.is_valid and footprint.area > 0
+    finally:
+        fleet.close()
 
 
 def test_recon_delivery_scene_6uav_capabilities_and_gui_tracking(monkeypatch) -> None:

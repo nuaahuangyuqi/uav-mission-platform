@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel
 from numpy.typing import NDArray
+from shapely.errors import GEOSException
 from shapely.geometry import Point, Polygon
 
 from pybullet_sim import camera
@@ -219,6 +220,39 @@ def test_camera_clips_wall_shadow_and_samples_open_ground_continuously() -> None
         open_ground = coverage((0, -2, 3.2), 0)
         cells = {tuple(point) for point in open_ground["ground_points"]}
         assert {(3.25 + 0.5 * i, y) for i in range(8) for y in (-2.75, -2.25, -1.75)} <= cells
+    finally:
+        fleet.close()
+
+
+def test_footprint_error_preserves_camera_frame_and_simulation_step(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene = load_scene(None)
+    fleet = Fleet(scene, ["uav_1"])
+    rgbd = camera.Camera(45, obstacles=scene.obstacles)
+    simulation = Simulation(fleet, rgbd, camera_hz=CONTROL_HZ)
+
+    def fail_footprint(*args: Any) -> list[tuple[float, float]]:
+        raise GEOSException("TopologyException: failed to merge footprint")
+
+    try:
+        drone = fleet.drones["uav_1"]
+        p.resetBasePositionAndOrientation(
+            drone.body, (0, -1, 3.2), (0, 0, 0, 1), physicsClientId=fleet.client,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(rgbd, "_footprint", fail_footprint)
+            simulation.step()
+        frame = simulation.image("uav_1")
+        snapshot = simulation.snapshot()
+        packet = snapshot.coverage_packets[0][1]["packet"]
+        assert packet["footprint"] == [] and packet["ground_points"]
+        assert any(entry["packet"]["type"] == "vision_detection" for _, entry in snapshot.payload_packets)
+        assert "相机可见外环计算失败" in caplog.text
+
+        simulation.step()
+        assert simulation.image("uav_1").timestamp > frame.timestamp
+        assert simulation.snapshot().coverage_packets[0][1]["packet"]["footprint"]
     finally:
         fleet.close()
 

@@ -3,7 +3,7 @@ from math import pi
 
 import numpy as np
 from numpy.typing import NDArray
-from shapely import get_parts, intersects, linestrings, union_all
+from shapely import area, convex_hull, get_parts, intersection, intersects, linestrings, multipoints, union_all
 from shapely.geometry import LineString, Point, Polygon
 
 from .scene import XY
@@ -77,8 +77,8 @@ def clip_footprint(
         directions[-1] = directions[0]
     rays = linestrings(np.stack((np.broadcast_to(eye[:2], directions.shape), eye[:2] + radius * directions), axis=1))
     spans = []
-    for ray in rays:
-        segments = [part for part in get_parts(visible.intersection(ray))
+    for hit in intersection(visible, rays):
+        segments = [part for part in get_parts(hit)
                     if isinstance(part, LineString) and not part.is_empty]
         if not segments:
             spans.append(None)
@@ -88,13 +88,13 @@ def clip_footprint(
         spans.append((start, end) if origin.distance(Point(start)) <= origin.distance(Point(end)) else (end, start))
 
     # 有遮挡的角度可能没有可见段，只拼相邻角度，再扣一次阴影防止边缘连线跨过窄墙。
-    strips = []
-    for left, right_span in pairwise(spans):
-        if left is not None and right_span is not None:
-            strip = Polygon((*left, *reversed(right_span)))
-            if strip.area > 0:
-                strips.append(strip)
-    outline = union_all(strips).intersection(visible)
+    corners = [(*left, *reversed(right_span)) for left, right_span in pairwise(spans)
+               if left is not None and right_span is not None]
+    if not corners:
+        return []
+    # 相邻射线之间的条带本应是凸的。两端几乎重合时，用凸包消除浮点误差造成的自交。
+    strips = convex_hull(multipoints(corners))
+    outline = union_all(strips[area(strips) > 0]).intersection(visible)
     # Wire 只传一个无洞外环，保留最大的可见连通片。
     parts = [part for part in get_parts(outline) if isinstance(part, Polygon) and not part.interiors]
     return list(max(parts, key=lambda part: part.area).exterior.coords)[:-1] if parts else []

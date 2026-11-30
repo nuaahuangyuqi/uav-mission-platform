@@ -104,6 +104,7 @@ class PlanScheduler:
         self.failure_reason: str | None = None
 
         self._graph: PlanGraph | None = None
+        self._microstep_revision = 0
         self._node_order: list[str] = []
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -122,6 +123,10 @@ class PlanScheduler:
     @property
     def graph_version(self) -> int | None:
         return self._graph.version if self._graph is not None else None
+
+    @property
+    def graph_stream_revision(self) -> tuple[int | None, int]:
+        return self.graph_version, self._microstep_revision
 
     async def run(
         self, mission: MissionIR, planner: PlannerPlugin, config: BaseModel, *, run_id: str | None = None,
@@ -458,7 +463,8 @@ class PlanScheduler:
                 else:
                     await self.world_store.set_command(job.drone_id, job.node_id, None)
                     job.cmd_id = None
-                    self._graph.version += 1
+                    # 微步完成只更新进度。补丁提交时单独检查涉及的无人机是否推进了微步。
+                    self._microstep_revision += 1
                     self._wake.set()
 
     def _record_command(
@@ -641,11 +647,15 @@ class PlanScheduler:
     async def _replan(
         self, mission: MissionIR, planner: PlannerPlugin, config: BaseModel, event: SystemEvent
     ) -> None:
-        for _ in range(MAX_PATCH_RETRIES + 1):
-            graph = self.active_graph
-            assert graph is not None
-            version = graph.version
-            kb = await self.world_store.snapshot()
+        for attempt in range(MAX_PATCH_RETRIES + 1):
+            async with self._lock:
+                if self.state in TERMINAL_STATES:
+                    return
+                graph = self.active_graph
+                assert graph is not None
+                version = graph.version
+                kb = await self.world_store.snapshot()
+                completed_steps = {drone_id: job.completed_steps for drone_id, job in self._executions.items()}
             started = perf_counter()
             solve_time: float | None = None
             patch = None
@@ -673,8 +683,21 @@ class PlanScheduler:
                     if patch is None:
                         self.recorder.record_plan("replan", "NO_OP", solve_time, version, event_id=event.event_id)
                         return
-                    # 图在算法线程计算期间仍可推进，版本过期时用最新快照重算。
-                    if patch.base_version != self._graph.version:
+                    # 保留执行图版本校验，同时保护补丁会用到的续飞断点。
+                    if (
+                        patch.base_version != version
+                        or version != self._graph.version
+                        or self._patch_progress_changed(patch, completed_steps)
+                    ):
+                        if attempt == MAX_PATCH_RETRIES:
+                            reason = "重规划补丁连续过期，当前计划继续执行"
+                            self.recorder.record_plan(
+                                "replan", "REJECTED", solve_time, self._graph.version,
+                                event_id=event.event_id, patch=patch, reason=reason,
+                            )
+                            logger.warning("重规划事件 %s：%s", event.event_id, reason)
+                            await self._publish_patch_rejected(event, reason)
+                            return
                         self.recorder.record_plan(
                             "replan", "STALE_RETRY", solve_time, self._graph.version,
                             event_id=event.event_id, patch=patch,
@@ -702,7 +725,20 @@ class PlanScheduler:
                         event_id=event.event_id, patch=patch, reason=self.failure_reason or "调度中止",
                     )
                 raise
-        logger.warning("重规划事件 %s 的补丁版本连续过期", event.event_id)
+
+    def _patch_progress_changed(self, patch: GraphPatch, previous_steps: dict[str, int]) -> bool:
+        assert self._graph is not None
+        edited_ids = set(patch.remove_node_ids) | patch.loop_target_updates.keys()
+        edited_ids.update(node.node_id for node in patch.upsert_nodes)
+        previous_nodes = [self._graph.nodes[key] for key in edited_ids if key in self._graph.nodes]
+        touched_nodes = patch.upsert_nodes + previous_nodes
+        touched_drones = set(patch.cancel_drone_ids) | {node.drone_id for node in touched_nodes}
+        touched_items = {node.item_id for node in touched_nodes if node.item_id is not None}
+        return any(
+            previous_steps.get(drone_id) != job.completed_steps
+            and (drone_id in touched_drones or self._graph.nodes[job.node_id].item_id in touched_items)
+            for drone_id, job in self._executions.items()
+        )
 
     async def _publish_patch_rejected(
         self, event: SystemEvent, reason: str, validation: ValidationResult | None = None,

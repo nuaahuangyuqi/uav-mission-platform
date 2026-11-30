@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from PIL import Image
 from scipy.ndimage import label
 from shapely import prepare
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon
 
 from .camera_visibility import OBSTACLE_TOLERANCE_M, clip_footprint, visible_points
@@ -138,8 +139,14 @@ class Camera:
         cells = (np.unique(np.floor(ground / COVERAGE_CELL_M + 1e-6), axis=0) + 0.5) * COVERAGE_CELL_M
         centers = np.column_stack((cells, np.zeros(len(cells))))
         cells = cells[visible_points(eye, centers, self._obstacles)]
+        try:
+            footprint = self._footprint(eye, forward, right, up)
+        except GEOSException as exc:
+            # 外环用于显示。该帧的深度覆盖格和目标检测仍可独立使用。
+            LOGGER.warning("相机可见外环计算失败 eye=%s forward=%s error=%s", eye.tolist(), forward.tolist(), exc)
+            footprint = []
         return {
-            "type": "camera_coverage", "footprint": self._footprint(eye, forward, right, up),
+            "type": "camera_coverage", "footprint": footprint,
             "ground_points": cells.tolist(), "cell_size_m": COVERAGE_CELL_M,
         }
 

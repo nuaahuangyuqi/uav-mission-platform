@@ -200,6 +200,75 @@ async def test_stale_patch_recomputes_while_other_drone_advances(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("touches_scan", [False, True])
+async def test_microstep_only_invalidates_patches_that_touch_its_work(
+    tmp_path: Path, touches_scan: bool,
+) -> None:
+    a, b = FakeDrone("a"), FakeDrone("b")
+    registry = PluginRegistry()
+    registry.register(PluginManifest(id="scan", category="skill"), ScanSkill())
+    scheduler, mission, clock = setup(tmp_path, a, b, registry=registry)
+    scan = PlanNode(node_id="scan", drone_id="a", skill_name="SCAN", item_id="area")
+    solving = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    attempts = 0
+
+    def replan(active: PlanGraph) -> GraphPatch:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            loop.call_soon_threadsafe(solving.set)
+            assert release.wait(1)
+        next_nodes = [node("new-work", "b")]
+        if touches_scan:
+            next_nodes.append(node("after-scan", "a", ("scan",)))
+        return GraphPatch(base_version=active.version, upsert_nodes=next_nodes)
+
+    planner = FakePlanner(graph(scan), replan)
+    async with asyncio.timeout(2):
+        run = asyncio.create_task(scheduler.run(mission, planner, Config(), run_id="scan-patch"))
+        first, _, _ = await a.calls.get()
+        await trigger(scheduler, clock)
+        await solving.wait()
+        revision = scheduler.graph_stream_revision
+        a.finish(first)
+        second, _, _ = await a.calls.get()
+        assert scheduler.graph_version == revision[0]
+        assert scheduler.graph_stream_revision != revision
+        release.set()
+
+        assigned, _, _ = await b.calls.get()
+        assert attempts == (2 if touches_scan else 1)
+        b.finish(assigned)
+        a.finish(second)
+        third, _, _ = await a.calls.get()
+        a.finish(third)
+        if touches_scan:
+            final, _, _ = await a.calls.get()
+            a.finish(final)
+        assert await run == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_repeated_stale_patch_publishes_rejection_and_keeps_plan(tmp_path: Path) -> None:
+    a = FakeDrone("a")
+    scheduler, mission, clock = setup(tmp_path, a)
+    planner = FakePlanner(graph(node("original")), lambda _: GraphPatch(base_version=0))
+    async with asyncio.timeout(2):
+        run = asyncio.create_task(scheduler.run(mission, planner, Config(), run_id="stale-rejected"))
+        original, _, _ = await a.calls.get()
+        with scheduler.event_bus.subscribe() as events:
+            await trigger(scheduler, clock)
+            while (event := await events.get()).event_type != "PATCH_REJECTED":
+                pass
+        assert event.payload["event_id"] == "inject"
+        assert len(planner.events) == 3
+        a.finish(original)
+        assert await run == "COMPLETED"
+
+
+@pytest.mark.asyncio
 async def test_failure_skips_barrier_descendants_and_records(tmp_path: Path) -> None:
     a, b = FakeDrone("a"), FakeDrone("b")
     scheduler, mission, clock = setup(tmp_path, a, b)
