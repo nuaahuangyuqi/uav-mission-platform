@@ -61,7 +61,7 @@ simulator:
     #   cargo_delivery_single - 物资投送场景（同上，单机 uav_1）
     #   survey_6uav           - 120×120m 围栏 / 中央 64×64m 视觉覆盖场景（六机）
     #   recon_delivery_6uav   - 120×120m 围栏 / 64×64m 17 障碍异构侦察查证与物资投送（4 搜索 + 2 投送）
-    preset: recon_delivery_6uav
+    preset: cargo_delivery
 
     # 通用默认参数（均可在下方具体 preset 中按场景单独覆盖）
     gui: true                        # true 开启原生 3D GUI 窗口，false 为无头模式
@@ -133,40 +133,6 @@ simulator:
           scout_4: [40, 20, 0]
           carrier_1: [-4, -40, 0]
           carrier_2: [4, -40, 0]
-      warehouse_security_10uav:
-        description: 80×80m 仓库十机定时巡检与红球协作引导出区
-        scene: simulators/pybullet_multirotor_sim/scenes/warehouse_security_80x80.json
-        drones: [guard_1, guard_2, guard_3, guard_4, guard_5, guard_6, guard_7, guard_8, guard_9, guard_10]
-        camera_hz: 1.5
-        camera_coverage: false
-        friendly_count: 3
-        intruder_count: 3
-        person_seed: 42
-        friendly_speed: 0.7
-        intruder_speed: 0.7
-        intruder_exit_speed: 1.4
-        drone_payloads:
-          guard_1: [rgbd_camera, guidance_beacon]
-          guard_2: [rgbd_camera, guidance_beacon]
-          guard_3: [rgbd_camera, guidance_beacon]
-          guard_4: [rgbd_camera, guidance_beacon]
-          guard_5: [rgbd_camera, guidance_beacon]
-          guard_6: [rgbd_camera, guidance_beacon]
-          guard_7: [rgbd_camera, guidance_beacon]
-          guard_8: [rgbd_camera, guidance_beacon]
-          guard_9: [rgbd_camera, guidance_beacon]
-          guard_10: [rgbd_camera, guidance_beacon]
-        initial_positions:
-          guard_1: [-32, -49, 0]
-          guard_2: [-16, -51, 0]
-          guard_3: [0, -49, 0]
-          guard_4: [16, -51, 0]
-          guard_5: [32, -49, 0]
-          guard_6: [-32, 51, 0]
-          guard_7: [-16, 49, 0]
-          guard_8: [0, 51, 0]
-          guard_9: [16, 49, 0]
-          guard_10: [32, 51, 0]
 
 # ------------------------------------------------------------
 # 3. 后端服务配置（FastAPI / Uvicorn）

@@ -7,12 +7,15 @@
 
 ## 1. 当前全局状态机（Current State）
 
-* **当前所处阶段**：`M23_CLEANUP`（用户取消仓库十机动态巡检场景，彻底清除 M23 相关全部改动并还原至 `f2b5353` 干净基线）
-* **当前子状态**：`M23_CLEANUP_PROMPT_ISSUED`（2026-11-30 已向用户输出精确文件级清理 Codex 指令，保护 `UMP_架构与插件生态介绍.pptx` 与 `docs/ORCHESTRATOR_MEMORY.md` 不受影响）
-* **待查验收重点**：
-  1. 8 个 M23 新增文件/目录已彻底删除，16 个被 M23 修改的文件已完整还原至 `f2b5353`（`git diff f2b5353 -- backend plugins frontend simulators launch.yaml scripts docs/HANDOFF.md` 为空）；
-  2. `UMP_架构与插件生态介绍.pptx` 保持完好；
-  3. 最小回归检查通过：`pytest backend/tests/test_launch_config.py backend/tests/test_scheduler.py simulators/pybullet_multirotor_sim/tests/test_flight_and_camera.py -q`、`./scripts/launch.py --dry-run`、前端 `npx tsc --noEmit && npm run build`。
+* **当前所处阶段**：`DEMO_BASELINE_READY`（`M23_CLEANUP` 已 `APPROVED`，代码与配置 100% 还原至 `f2b5353` 干净基线）
+* **当前子状态**：`APPROVED`（2026-11-30 独立清尾并验收完成）
+* **最新验收证据**：
+  1. 清理 `launch.yaml` 残留的 `warehouse_security_10uav` 预设，从 Git 索引移除 WPS 锁文件 `.~UMP_架构与插件生态介绍.pptx`（保留磁盘文件不影响已打开的 WPS）并在 `.gitignore` 补齐 `.~*` / `~$*`；
+  2. `git diff f2b5353 -- backend plugins frontend simulators launch.yaml scripts docs/HANDOFF.md` 为空，`UMP_架构与插件生态介绍.pptx` 完好；
+  3. 核心回归全绿：`pytest` `25 passed` (3.45s)、`scripts/launch.py --dry-run` 通过、前端 `npx tsc --noEmit && npm run build` (1.09s) 通过。
+* **下一步路线（用户已确认）**：
+  1. **近期**：汇报演示（核心展示微内核 + 五类插件开发架构、纯插件扩展边界与典型多机场景，已自备六机异构搜投离线回放 JSON 保底）；
+  2. **中期**：与实验室硬件/飞控人员对接后，面向 **PX4** 与 **大疆工业机** 推进独立 `DronePlugin` 真机适配器接入（先 SITL 过 8 项准入门禁，再地面无桨联调与单/多机实飞）。
 * **历史基线备忘**：
   - `f2b5353` 为已稳定基线（含 M1～M22 + PyBullet 相机异常退出修复 + 在线重规划冲突修复）。
 
@@ -44,4 +47,4 @@
 * **项目定位**：纯工程化实验室无人机任务规划与执行系统（不做实验回放与多算法对比）。
 * **职责边界**：无人机底层控制、航点跟踪、避障、多机防撞归执行端自主实现，不耦合进平台微内核。
 * **插件自包含原则**：所有新增任务与规划算法均以独立、自包含插件目录落在 `plugins/` 下（内部允许相对导入私有辅助模块），严禁向 `backend/src/ump/` 扩张共享算法库。
-* **推进状态**：M1～M14 底座闭环已完备；当前进入首批典型任务插件与场景落地，优先实现 M15（40×40m 多障碍视觉搜索 + 吊挂切绳单架次物资投送）。
+* **推进状态**：M1～M22 仿真与控制台全栈基线已稳态封口；汇报演示完成后，进入实验室真机（PX4 / 大疆工业机）适配器对接阶段。
