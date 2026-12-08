@@ -13,6 +13,7 @@ const gears: Record<string, Gear> = { Digit1: 1, Digit2: 2, Digit3: 3 };
 const presetLabels = { 1: '平稳', 2: '标准', 3: '运动' };
 const directionGlyph: Record<Direction, string> = { up: '↑', left: '←', right: '→', down: '↓' };
 const directionList: Direction[] = ['up', 'left', 'right', 'down'];
+const reconnectDelays = [300, 800, 1500];
 
 function RcDial({ side, mode, stick, held, disabled, change }: {
   side: StickSide; mode: Mode; stick: Stick; held: Set<string>; disabled: boolean;
@@ -71,13 +72,14 @@ function RcDial({ side, mode, stick, held, disabled, change }: {
   </div>;
 }
 
-export default function VirtualRcPad({ droneId, drone, blockedReason, armed, setArmed, command, receive }: {
-  droneId: string; drone: Drone | null; blockedReason?: string; armed: boolean; setArmed: (value: boolean) => void;
+export default function VirtualRcPad({ droneId, drone, available, blockedReason, armed, setArmed, command, receive }: {
+  droneId: string; drone: Drone | null; available: boolean; blockedReason?: string; armed: boolean; setArmed: (value: boolean) => void;
   command: SingleCommand | null; receive: (state: Drone | null, command: SingleCommand | null) => void;
 }) {
   const [mode, setMode] = useState<Mode>(2);
   const [speeds, setSpeeds] = useState(loadRcSpeeds);
   const [connected, setConnected] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [display, setDisplay] = useState(idle);
   const [error, setError] = useState('');
   const heldKeys = useRef(new Set<string>());
@@ -86,9 +88,14 @@ export default function VirtualRcPad({ droneId, drone, blockedReason, armed, set
   const activeSpeeds = useRef(speeds);
   const braked = useRef(false);
   const currentReceiver = useRef(receive);
+  const currentCommand = useRef(command);
+  const currentAvailability = useRef(available);
   currentReceiver.current = receive;
+  currentCommand.current = command;
+  currentAvailability.current = available;
   const sendRef = useRef<() => void>(() => undefined);
   const clearRef = useRef<() => void>(() => undefined);
+  const stopRef = useRef<() => void>(() => undefined);
 
   function changeSpeeds(value: RcSpeeds) {
     activeSpeeds.current = value;
@@ -99,11 +106,15 @@ export default function VirtualRcPad({ droneId, drone, blockedReason, armed, set
 
   useEffect(() => {
     if (!armed || blockedReason || !droneId) return;
-    const socket = api.controlSocket(droneId);
+    let socket: WebSocket | undefined;
+    let closedLocally = false;
+    let acceptingInput = false;
+    let retryTimer: number | undefined;
+    let retries = 0;
     let frame: ControlFrame = zero;
     const transmit = () => {
-      if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount === 0) {
-        socket.send(JSON.stringify({ type: 'rc', ...frame }));
+      if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount === 0) {
+        socket.send(JSON.stringify({ type: 'rc', ...(currentAvailability.current ? frame : zero) }));
       }
     };
     function update() {
@@ -118,23 +129,40 @@ export default function VirtualRcPad({ droneId, drone, blockedReason, armed, set
       braked.current = false;
       frame = zero;
       setDisplay(idle);
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'rc', ...zero }));
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'rc', ...zero }));
+    }
+    function closeLocally() {
+      closedLocally = true;
+      acceptingInput = false;
+      window.clearTimeout(retryTimer);
+      clear();
+      if (socket) {
+        socket.onmessage = socket.onopen = socket.onclose = null;
+        socket.close();
+        socket = undefined;
+      }
+      setConnected(false);
+      setReconnecting(false);
     }
     sendRef.current = update;
     clearRef.current = clear;
+    stopRef.current = closeLocally;
 
     const editable = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
     function down(event: KeyboardEvent) {
       if (document.activeElement?.closest(editable) || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
       if (!isDriveKey(event.code) && !gears[event.code] && event.code !== 'Space') return;
       event.preventDefault();
-      if (event.repeat || socket.readyState !== WebSocket.OPEN) return;
+      if (event.repeat || !acceptingInput) return;
       if (event.code === 'Space') {
         clear();
         braked.current = true;
-        void api.cancelCommand(droneId).catch(failure => setError(errorText(failure)));
+        if (currentCommand.current?.status === 'RUNNING') {
+          void api.cancelCommand(droneId).catch(failure => setError(errorText(failure)));
+        }
         return;
       }
+      if (!currentAvailability.current) return;
       if (gears[event.code]) { changeSpeeds(speedPresets[gears[event.code]]); return; }
       if (!braked.current) { heldKeys.current.add(event.code); update(); }
     }
@@ -146,48 +174,73 @@ export default function VirtualRcPad({ droneId, drone, blockedReason, armed, set
       // 调速可作用于已压住的杆量。输入框聚焦期间仍拦截新的飞行按键。
       if (event.target instanceof Element && event.target.closest(editable) && !event.target.matches('[data-rc-speed]')) clear();
     }
-    function release() { clear(); setArmed(false); }
-    function hide() { if (document.hidden) release(); }
+    function hide() {
+      if (document.hidden) { closeLocally(); setArmed(false); }
+    }
 
-    socket.onopen = () => { setConnected(true); transmit(); };
-    socket.onmessage = event => {
-      const data = JSON.parse(event.data);
-      if (data.type === 'snapshot') currentReceiver.current(data.telemetry, data.command);
-      if (data.type === 'error') setError(data.detail);
-    };
-    socket.onclose = event => {
-      setError(event.reason || '遥控连接已关闭。');
-      setArmed(false);
-    };
+    function connect() {
+      if (closedLocally || document.hidden) return;
+      const connection = socket = api.controlSocket(droneId);
+      connection.onopen = () => transmit();
+      connection.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'snapshot') {
+          // 收到服务端快照后才视为重连成功，避免刚握手就断开时反复重试。
+          retries = 0;
+          acceptingInput = true;
+          setConnected(true);
+          setReconnecting(false);
+          currentReceiver.current(data.telemetry, data.command);
+        }
+        if (data.type === 'error') setError(data.detail);
+      };
+      connection.onclose = event => {
+        socket = undefined;
+        acceptingInput = false;
+        clear();
+        setConnected(false);
+        currentReceiver.current(null, null);
+        if (closedLocally || document.hidden) return;
+        if (event.code === 4403 || retries >= reconnectDelays.length) {
+          setError(event.code === 4403 ? event.reason || '遥控权限被拒绝。' : '遥控重连失败，请重新启用摇杆。');
+          setArmed(false);
+          return;
+        }
+        setReconnecting(true);
+        retryTimer = window.setTimeout(connect, reconnectDelays[retries++]);
+      };
+    }
+
+    connect();
     const timer = window.setInterval(transmit, 50);
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
-    window.addEventListener('blur', release);
+    window.addEventListener('blur', clear);
     document.addEventListener('focusin', focus);
     document.addEventListener('visibilitychange', hide);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('keydown', down);
       window.removeEventListener('keyup', up);
-      window.removeEventListener('blur', release);
+      window.removeEventListener('blur', clear);
       document.removeEventListener('focusin', focus);
       document.removeEventListener('visibilitychange', hide);
-      clear();
-      sendRef.current = clearRef.current = () => undefined;
-      socket.onmessage = socket.onopen = socket.onclose = null;
-      socket.close();
-      setConnected(false);
+      closeLocally();
+      sendRef.current = clearRef.current = stopRef.current = () => undefined;
     };
   }, [armed, blockedReason, droneId, setArmed]);
 
+  useEffect(() => { if (!available) clearRef.current(); }, [available]);
+
   function move(side: StickSide, value: Stick) {
-    if (braked.current) return;
+    if (braked.current || !ready) return;
     pointers.current[side] = value;
     sendRef.current();
   }
 
-  const ready = armed && connected && !blockedReason;
-  const status = blockedReason ?? (!armed ? '遥控未启用' : !connected ? '正在连接遥控' :
+  const ready = armed && connected && available && !blockedReason;
+  const status = blockedReason ?? (!armed ? '遥控未启用' : reconnecting ? '正在重连遥控…' : !connected ? '正在连接遥控' :
+    !available ? '遥测暂不可用，等待恢复…' :
     command?.status === 'PREEMPTED' && command.skill_name === 'GOTO' ? '摇杆已抢占航点' :
     drone && drone.pose.z <= 0.05 ? '地面上锁防滑' : display.moving || drone?.status === 'MANUAL' ? '手控飞行中' :
     command?.status === 'RUNNING' ? (command.skill_name === 'GOTO' ? '航点指令执行中 · 推杆可抢占' : '单步指令执行中') : '空中定点保持');
@@ -195,7 +248,7 @@ export default function VirtualRcPad({ droneId, drone, blockedReason, armed, set
   return <section className="virtual-rc" aria-label="双摇杆控制">
     <div className="os-section-head"><h3>虚拟遥控器</h3>
       <button className={armed ? '' : 'primary'} disabled={Boolean(blockedReason)} aria-pressed={armed} onClick={() => {
-        if (armed) clearRef.current();
+        if (armed) stopRef.current();
         else setError('');
         setArmed(!armed);
       }}>{armed ? '停用摇杆' : '启用摇杆'}</button></div>

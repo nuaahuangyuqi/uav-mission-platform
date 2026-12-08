@@ -25,6 +25,8 @@ class DronePlugin(ABC):
     drone_id: str
     supports_single_commands = False
     supports_manual_control = False
+    supports_priority_land = False
+    default_manual_takeoff_altitude_m = 2.5
     # 在适配器内规划返航等航段时，需要拿到当前场地围栏与限高。
     uses_task_flight_limits = False
 

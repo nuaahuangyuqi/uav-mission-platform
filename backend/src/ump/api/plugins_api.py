@@ -251,13 +251,15 @@ async def activate_fleet(request: Request, body: FleetActivation) -> list[FleetD
 @router.post("/drones/{drone_id}/commands", status_code=202)
 async def start_command(request: Request, drone_id: str, body: SingleCommandRequest) -> SingleCommandRecord:
     platform = request.app.state.platform
-    async with platform.lock:
-        try:
+    try:
+        if body.skill_name == "LAND" and platform.manual.supports_priority_land(drone_id):
+            return await platform.manual.land_now(drone_id)
+        async with platform.lock:
             return await platform.manual.start(drone_id, body.skill_name, body.params)
-        except ControlError as exc:
-            raise HTTPException(exc.status, str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(503, str(exc)) from exc
+    except ControlError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @router.get("/drones/{drone_id}/commands")

@@ -59,6 +59,7 @@ export type FleetEntry = {
   display_status: 'CONNECTED_INACTIVE' | 'ACTIVE_IDLE' | 'ACTIVE_FLYING' | 'OFFLINE' | 'FAULT' | 'REJECTED';
   activated: boolean; telemetry: Drone | null; capabilities: string[]; payloads: string[];
   manual_control_supported: boolean; single_command_supported?: boolean;
+  priority_land_supported?: boolean; default_manual_takeoff_altitude_m?: number;
 };
 export type SingleCommand = {
   cmd_id: string; skill_name: string; status: 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'PREEMPTED';

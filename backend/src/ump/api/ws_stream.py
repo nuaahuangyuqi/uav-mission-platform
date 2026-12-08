@@ -108,6 +108,9 @@ async def drone_control_stream(socket: WebSocket, drone_id: str) -> None:
         try:
             platform.manual.claim(drone_id, owner)
         except ControlError as exc:
+            if exc.status == 403:
+                # 同源连接需完成握手，浏览器才能收到权限拒绝的关闭码。
+                await socket.accept()
             await socket.close(code=4000 + exc.status, reason=str(exc)[:40])
             return
     await socket.accept()
@@ -125,6 +128,11 @@ async def drone_control_stream(socket: WebSocket, drone_id: str) -> None:
                     return
                 kind = message.pop("type", None)
                 if kind == "ping":
+                    async with platform.lock:
+                        session = platform.manual.sessions.get(drone_id)
+                        now = platform.clock.now()
+                        if session is not None and session.owner == owner and now < session.updated_at + session.release_after:
+                            session.updated_at = now
                     await socket.send_json({"type": "pong"})
                 elif kind == "rc":
                     try:

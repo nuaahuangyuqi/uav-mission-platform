@@ -21,7 +21,7 @@ from ump.core.world_store import HEARTBEAT_TIMEOUT, WorldStore
 from ump.interfaces import DiscoveredDrone, DronePlugin, L0_REQUIRED_SKILLS, ProgressCallback
 
 from .config import COMMAND_PORT, DEFAULT_HOST, STATE_PORT, TelloConfig
-from .tello_io import Telemetry, TelloIO, TelloReplyError, listen_udp
+from .tello_io import Telemetry, TelloIO, TelloReplyError, listen_udp, receive_udp, tello_wifi_interface
 from .video import TelloVideo, find_ffmpeg
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,12 @@ POSITION_TOLERANCE_M = 0.20
 BRAKE_TIMEOUT_SEC = 3.0
 RC_TIMEOUT_SEC = 0.6
 MAX_MOTION_REPLY_SEC = 13.0
+SDK_SOURCE_PORT = 8889
+KEEPALIVE_TIMEOUT_SEC = 2.0
+KEEPALIVE_FAILURE_LIMIT = 3
+LINK_RETRY_SEC = 2.0
+VIDEO_RETRY_SEC = 2.0
+VIDEO_RETRY_LIMIT = 3
 
 
 @dataclass
@@ -48,6 +54,8 @@ class TelloDroneAdapter(DronePlugin):
     drone_id = "tello_1"
     supports_single_commands = True
     supports_manual_control = True
+    supports_priority_land = True
+    default_manual_takeoff_altitude_m = NATIVE_TAKEOFF_M
     uses_task_flight_limits = True
 
     def __init__(self, *, clock: ClockProvider | None = None, world_store: WorldStore | None = None) -> None:
@@ -62,8 +70,13 @@ class TelloDroneAdapter(DronePlugin):
         self._reader: asyncio.Task[None] | None = None
         self._keeper: asyncio.Task[None] | None = None
         self._action: asyncio.Task[None] | None = None
+        self._brake_task: asyncio.Task[None] | None = None
+        self._landing_pending: Command | None = None
         self._active: Command | None = None
         self._video: TelloVideo | None = None
+        self._ffmpeg: str | None = None
+        self._video_retry_at: float | None = None
+        self._video_retries = 0
         self._stream_requested = False
         self._connected = False
         self._reset_telemetry()
@@ -85,8 +98,7 @@ class TelloDroneAdapter(DronePlugin):
             # 独占状态端口也保护同一台电脑上其他使用标准状态端口的进程。
             with listen_udp(STATE_PORT):
                 async with asyncio.timeout(timeout_sec / clock.time_scale()):
-                    endpoint = await cls._resolve(host, COMMAND_PORT)
-                    link = TelloIO(endpoint, clock)
+                    link = await cls._open_link(host, COMMAND_PORT, clock)
                     try:
                         await link.request("command", timeout_sec)
                     finally:
@@ -101,18 +113,23 @@ class TelloDroneAdapter(DronePlugin):
         )]
 
     @staticmethod
-    async def _resolve(host: str, port: int) -> tuple[str, int]:
+    async def _open_link(host: str, port: int, clock: ClockProvider) -> TelloIO:
         addresses = await asyncio.get_running_loop().getaddrinfo(
             host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM,
         )
         address = addresses[0][4]
-        return address[0], address[1]
+        endpoint = address[0], address[1]
+        interface = await tello_wifi_interface(endpoint[0])
+        # 扫描和连接都复用官方单机示例的本地控制端口，避免换源端口后飞控回执发到旧端口。
+        source_port = SDK_SOURCE_PORT if endpoint == (DEFAULT_HOST, COMMAND_PORT) else 0
+        return TelloIO(endpoint, clock, interface=interface, source_port=source_port)
 
     def _reset_telemetry(self) -> None:
         self._ready = asyncio.Event()
         self._sample: Telemetry | None = None
         self._heartbeat = 0.0
         self._sequence = self._still_samples = self._ground_samples = 0
+        self._airborne_still_samples = 0
         self._yaw_zero = 0.0
         self._airborne = self._braking = self._fault = False
         self._manual_at: float | None = None
@@ -133,23 +150,29 @@ class TelloDroneAdapter(DronePlugin):
                 self._terminal.clear()
             self._config, self.drone_id = options, options.drone_id
             self._pose = self._home = PointENU(x=options.home_x_m, y=options.home_y_m, z=0, yaw=options.home_yaw_rad)
+            waiting_for = f"SDK 握手回执（{options.host}:{options.command_port}）"
             try:
                 async with asyncio.timeout(options.connect_timeout_sec / self._clock.time_scale()):
                     self._state_socket = listen_udp(options.state_port)
-                    endpoint = await self._resolve(options.host, options.command_port)
-                    self._io = TelloIO(endpoint, self._clock)
-                    self._reader = asyncio.create_task(self._read_states(self._state_socket, endpoint[0]))
+                    self._io = await self._open_link(options.host, options.command_port, self._clock)
+                    host = self._io.endpoint[0]
+                    self._reader = asyncio.create_task(self._read_states(self._state_socket, host))
                     await self._io.request("command", options.connect_timeout_sec)
+                    waiting_for = f"首帧有效遥测（本机 UDP {options.state_port}）"
                     await self._ready.wait()
                 if self._airborne:
                     raise ValueError("请让 Tello 落地后接入，以便校准室内起飞点")
-                self._keeper = asyncio.create_task(self._maintain_link())
                 if options.enable_video:
-                    await self._start_video(endpoint[0])
+                    self._ffmpeg = find_ffmpeg()
+                    if self._ffmpeg is None:
+                        logger.warning("未找到 ffmpeg，Tello 图传不可用，飞行控制仍可使用")
+                    else:
+                        await self._start_video(self._ffmpeg, min(2.0, options.connect_timeout_sec))
                 self._connected = True
+                self._keeper = asyncio.create_task(self._maintain_link())
                 await self._publish()
             except TimeoutError as exc:
-                raise OSError("连接 Tello 超时：未收到 SDK 回执或有效遥测") from exc
+                raise OSError(f"连接 Tello 超时：未收到{waiting_for}") from exc
             finally:
                 if not self._connected:
                     await self._disconnect()
@@ -183,6 +206,8 @@ class TelloDroneAdapter(DronePlugin):
             finally:
                 self._io = self._state_socket = self._video = None
                 self._action = self._keeper = self._reader = None
+                self._ffmpeg = self._video_retry_at = None
+                self._video_retries = 0
                 self._stream_requested = False
                 self._reset_telemetry()
                 if self._owns_wifi:
@@ -197,10 +222,9 @@ class TelloDroneAdapter(DronePlugin):
                 await task
 
     async def _read_states(self, sock: socket.socket, host: str) -> None:
-        loop = asyncio.get_running_loop()
         try:
             while True:
-                data, address = await loop.sock_recvfrom(sock, 2048)
+                data, address = await receive_udp(sock, 2048)
                 if address[0] == host and (sample := Telemetry.parse(data)) is not None:
                     self._integrate(sample)
                     self._ready.set()
@@ -219,6 +243,9 @@ class TelloDroneAdapter(DronePlugin):
         self._sequence += 1
         self._still_samples = self._still_samples + 1 if sample.stopped else 0
         near_ground = max(sample.altitude, sample.height or 0.0) <= GROUND_HEIGHT_M
+        self._airborne_still_samples = (
+            self._airborne_still_samples + 1 if not near_ground and sample.stopped else 0
+        )
         self._ground_samples = self._ground_samples + 1 if near_ground else 0
         if not near_ground:
             self._airborne = True
@@ -293,19 +320,49 @@ class TelloDroneAdapter(DronePlugin):
         return self._io
 
     async def _maintain_link(self) -> None:
+        missed_replies = 0
+        retry_at = 0.0
         while True:
             await self._clock.sleep(min(0.1, self._config.keepalive_interval_sec))
+            link = self._link()
             try:
                 if self._manual_at is not None and (
                     not self._fresh() or self._clock.now() - self._manual_at >= RC_TIMEOUT_SEC
                 ):
-                    self._link().send_rc(0, 0, 0, 0)
+                    link.send_rc(0, 0, 0, 0)
                     self._manual_at = None
                     await self._publish()
-                if self._clock.now() - self._link().last_sent >= self._config.keepalive_interval_sec:
-                    await self._link().request("battery?", 1.0, idle_for=self._config.keepalive_interval_sec)
-            except (OSError, TimeoutError) as exc:
-                logger.warning("Tello 保活失败：%s", exc)
+            except OSError as exc:
+                self._fault = True
+                self._manual_at = None
+                logger.warning("Tello 遥控归零失败：%s", exc)
+                await self._publish()
+
+            if (not self._fresh() or self._landing_pending or self._braking or self._manual_at is not None
+                    or (self._active is not None and self._active.skill != "HOVER")):
+                continue
+            now = self._clock.now()
+            idle_for = 0.0 if self._fault else self._config.keepalive_interval_sec
+            if now >= retry_at and now - link.last_sent >= idle_for:
+                try:
+                    if await link.request("battery?", KEEPALIVE_TIMEOUT_SEC, idle_for=idle_for):
+                        missed_replies = 0
+                        if self._fault:
+                            self._fault = False
+                            await self._publish()
+                except TelloReplyError as exc:
+                    missed_replies = 0
+                    logger.warning("Tello 保活收到拒绝回执：%s", exc)
+                except (OSError, TimeoutError) as exc:
+                    missed_replies += 1
+                    logger.warning("Tello 保活连续 %d 次无响应：%s", missed_replies, str(exc) or "电量查询超时")
+                    if missed_replies >= KEEPALIVE_FAILURE_LIMIT and not self._fault:
+                        self._fault = True
+                        await self._publish()
+                if self._fault:
+                    retry_at = self._clock.now() + LINK_RETRY_SEC
+            if self._fresh() and not self._fault:
+                await self._recover_video()
 
     def get_capabilities(self) -> tuple[list[str], list[str]]:
         return list(L0_REQUIRED_SKILLS), ["rgb_camera"] if self._video_ready() else []
@@ -315,16 +372,13 @@ class TelloDroneAdapter(DronePlugin):
             return self._video is not None and self._video.running and self._stream_requested
         return self._config.enable_video and find_ffmpeg() is not None
 
-    async def _start_video(self, host: str) -> None:
-        ffmpeg = find_ffmpeg()
-        if ffmpeg is None:
-            logger.warning("未找到 ffmpeg，Tello 图传不可用，飞行控制仍可使用")
-            return
-        video = TelloVideo(host, self._config.video_port, self._clock)
+    async def _start_video(self, ffmpeg: str, timeout_sec: float) -> None:
+        link = self._link()
+        video = TelloVideo(link.endpoint[0], self._config.video_port, self._clock)
         try:
             await video.start(ffmpeg)
             self._stream_requested = True
-            await self._link().request("streamon", min(2.0, self._config.connect_timeout_sec))
+            await link.request("streamon", timeout_sec)
         except (OSError, TimeoutError) as exc:
             logger.warning("Tello 图传启动失败：%s", exc)
         else:
@@ -332,6 +386,30 @@ class TelloDroneAdapter(DronePlugin):
         finally:
             if self._video is None:
                 await video.close()
+
+    async def _recover_video(self) -> None:
+        if (self._ffmpeg is None or self._video_retries >= VIDEO_RETRY_LIMIT
+                or (self._video is not None and self._video.running)):
+            self._video_retry_at = None
+            return
+        now = self._clock.now()
+        if self._video_retry_at is None:
+            self._video_retry_at = now + VIDEO_RETRY_SEC
+            return
+        if now < self._video_retry_at:
+            return
+        # 只在控制通道空闲时重启。优先降落和刹停可以取消保活任务，抢回控制通道。
+        if self._manual_at is not None or self._landing_pending or self._braking or (
+            self._active is not None and self._active.skill != "HOVER"
+        ):
+            return
+        self._video_retries += 1
+        self._video_retry_at = now + VIDEO_RETRY_SEC
+        if self._video is not None:
+            await self._video.close()
+            self._video = None
+        logger.warning("Tello 图传解码器中断，重启 %d/%d", self._video_retries, VIDEO_RETRY_LIMIT)
+        await self._start_video(self._ffmpeg, 0.8)
 
     async def fetch_camera_frame(self, kind: Literal["rgb", "depth"]) -> tuple[bytes, str] | None:
         if kind == "rgb" and self._video_ready() and self._video is not None and self._video.latest is not None:
@@ -352,7 +430,9 @@ class TelloDroneAdapter(DronePlugin):
             return "Tello 遥测不可用或刹停未确认"
         if not self._airborne:
             return "Tello 处于地面待命状态，请先起飞后再推杆"
-        if self._braking or (self._active is not None and self._active.skill != "GOTO"):
+        if self._landing_pending or self._braking or (
+            self._active is not None and self._active.skill not in {"GOTO", "HOVER"}
+        ):
             return "Tello 正在起降、返航或刹停，请等待动作结束"
         return None
 
@@ -383,9 +463,12 @@ class TelloDroneAdapter(DronePlugin):
         command = self._active
         if command is None or command.cmd_id != cmd_id:
             command = Command(cmd_id, skill_name)
-            if error := self._start_error(skill_name):
-                return deepcopy(self._finish(command, "FAILED", error))
-            self._launch(command, params.copy())
+            if skill_name == "LAND":
+                command = await self._start_landing(command)
+            else:
+                if error := self._start_error(skill_name):
+                    return deepcopy(self._finish(command, "FAILED", error))
+                self._launch(command, params.copy())
         # 由独立任务持有原语。调用方取消等待或重复传入 ID 都不会重复发送动作。
         reported = -1.0
         while command.terminal is None:
@@ -400,10 +483,36 @@ class TelloDroneAdapter(DronePlugin):
             await progress_cb(1.0)
         return deepcopy(terminal)
 
+    async def _start_landing(self, command: Command) -> Command:
+        if self._landing_pending:
+            if self._landing_pending.cmd_id == command.cmd_id:
+                return self._landing_pending
+            self._finish(command, "FAILED", "已有立即降落请求")
+            return command
+        self._landing_pending = command
+        try:
+            # 悬停急停可能占着锁等待回执。先中断它的等待，再接管控制。
+            if self._brake_task is not None:
+                self._brake_task.cancel()
+            async with self._stop_lock:
+                previous = self._active
+                if previous is not None and previous.cmd_id == command.cmd_id:
+                    return previous
+                if not self._connected or (previous is not None and previous.skill == "LAND"):
+                    self._finish(command, "FAILED", "Tello 尚未连接或已有降落指令")
+                    return command
+                await self._cancel_task(self._action)
+                if previous is not None:
+                    self._finish(previous, "PREEMPTED", "Tello 降落接管")
+                self._launch(command, {})
+                return command
+        finally:
+            self._landing_pending = None
+
     def _start_error(self, skill_name: str) -> str | None:
         if not self._connected or not self._fresh() or self._fault:
             return "Tello 遥测不可用或刹停未确认"
-        if self._active is not None or self._braking or self._manual_at is not None:
+        if self._active is not None or self._braking or self._manual_at is not None or self._landing_pending:
             return "Tello 已有动作、刹停或遥控正在进行"
         if skill_name not in L0_REQUIRED_SKILLS:
             return f"Tello 不支持动作 {skill_name}"
@@ -437,11 +546,15 @@ class TelloDroneAdapter(DronePlugin):
         except (TimeoutError, OSError) as exc:
             error = str(exc) or f"Tello {command.skill} 等待回执或遥测超时"
             # 长动作的回执超时后，只有停稳确认才能重新开放控制。
-            try:
-                await self._brake(BRAKE_TIMEOUT_SEC)
-            except (OSError, TimeoutError) as brake_error:
+            if command.skill == "LAND":
+                # 降落可能正在进行，这时不能再发 stop 打断。
                 self._fault = True
-                error += f"。刹停未确认：{str(brake_error) or '等待遥测超时'}"
+            else:
+                try:
+                    await self._brake(BRAKE_TIMEOUT_SEC)
+                except (OSError, TimeoutError) as brake_error:
+                    self._fault = True
+                    error += f"。刹停未确认：{str(brake_error) or '等待遥测超时'}"
             self._finish(command, "FAILED", error)
         except (TypeError, ValueError, KeyError) as exc:
             self._finish(command, "FAILED", str(exc))
@@ -477,7 +590,7 @@ class TelloDroneAdapter(DronePlugin):
                     return
             raise OSError("Tello 悬停时遥测已断开")
         elif skill == "LAND":
-            await self._land()
+            await self._land(priority=True)
         else:
             await self._return_home(command, params.get("return_altitude"))
 
@@ -514,12 +627,31 @@ class TelloDroneAdapter(DronePlugin):
             if self._transform.fleet_to_enu(PointENU(x=0, y=0, z=NATIVE_TAKEOFF_M)).z > self._frame.max_alt:
                 raise ValueError("场地限高低于 Tello 原生起飞高度")
             self._check_route(self._pose, target)
-            await self._send("takeoff")
-            await self._wait_until(lambda: self._airborne, 2.0)
+            await self._native_takeoff(target.z, require_ack=altitude > 1.0)
         self._progress(command, 0.4)
         if altitude > 1.0 and target.z - self._pose.z > POSITION_TOLERANCE_M:
             await self._fly_to(command, PointENU(x=self._pose.x, y=self._pose.y, z=target.z),
                                self._config.default_speed_mps, start_progress=0.4)
+
+    async def _native_takeoff(self, target_z: float, *, require_ack: bool) -> None:
+        self._airborne_still_samples = 0
+        minimum_height = max(GROUND_HEIGHT_M + 0.1, min(target_z, NATIVE_TAKEOFF_M) - 0.3)
+        budget = min(self._config.command_timeout_sec, MAX_MOTION_REPLY_SEC)
+        reply = asyncio.create_task(self._send("takeoff"))
+        settled = asyncio.create_task(self._wait_until(
+            lambda: self._pose.z >= minimum_height and self._airborne_still_samples >= 3, budget,
+        ))
+        try:
+            done, _ = await asyncio.wait({reply, settled}, return_when=asyncio.FIRST_COMPLETED)
+            if require_ack or reply in done:
+                await reply
+            # 低空原生起飞以新鲜、连续的离地停稳遥测为准，避免迟到的 ACK 锁住摇杆。
+            await settled
+        finally:
+            for task in (reply, settled):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(reply, settled, return_exceptions=True)
 
     def _check_route(self, start: PointENU, target: PointENU) -> None:
         origin, destination = self._transform.fleet_to_enu(start), self._transform.fleet_to_enu(target)
@@ -567,13 +699,57 @@ class TelloDroneAdapter(DronePlugin):
             await self._send(f"{'ccw' if degrees > 0 else 'cw'} {abs(degrees)}")
             await self._wait_until(lambda: abs(math.remainder(yaw - (self._pose.yaw or 0.0), math.tau)) < 0.12, 2.0)
 
-    async def _land(self) -> None:
-        if self._airborne:
-            before = self._sequence
+    async def _land(self, *, priority: bool = False) -> None:
+        if not self._airborne and not priority:
+            return
+        before = self._sequence
+
+        def landed() -> bool:
+            return self._sequence >= before + 3 and not self._airborne and self._ground_samples >= 3
+
+        if not priority:
             await self._send("land")
-            await self._wait_until(
-                lambda: self._sequence >= before + 3 and not self._airborne and self._ground_samples >= 3, 3.0,
-            )
+            await self._wait_until(landed, 3.0)
+            return
+
+        self._manual_at = None
+        await self._cancel_task(self._keeper)
+        try:
+            link = self._link()
+            before = self._sequence
+            deadline = self._clock.now() + min(3.0, self._config.command_timeout_sec)
+            reply_error: OSError | None = None
+            while (remaining := deadline - self._clock.now()) > 0:
+                try:
+                    await link.request("land", min(1.0, remaining), priority=True)
+                except (TelloReplyError, TimeoutError) as exc:
+                    reply_error = exc
+                    if not self._fresh() or not self._airborne:
+                        break
+                    # 部分固件在起飞尚未结束时拒绝第一条降落。只在新鲜遥测仍显示离地时重试。
+                    await self._clock.sleep(0.25)
+                else:
+                    reply_error = None
+                    break
+            try:
+                async with asyncio.timeout(3.0 / self._clock.time_scale()):
+                    while not (self._fresh() and landed()):
+                        await self._clock.sleep(0.04)
+            except TimeoutError as exc:
+                detail = str(reply_error or exc) or "未收到落地遥测"
+                raise OSError(f"Tello 降落未确认：{detail}") from exc
+            if isinstance(reply_error, TimeoutError):
+                # 落地已由遥测确认，再单独核验控制链路，避免一次 land 丢包锁住下一次起飞。
+                try:
+                    await link.request("battery?", 1.0)
+                except (OSError, TimeoutError) as exc:
+                    self._fault = True
+                    logger.warning("Tello 已落地，控制链路复核未通过：%s", str(exc) or "电量查询超时")
+                    return
+            self._fault = False
+        finally:
+            if self._connected and (self._keeper is None or self._keeper.done()):
+                self._keeper = asyncio.create_task(self._maintain_link())
 
     async def _return_home(self, command: Command, requested: Any) -> None:
         if not self._airborne:
@@ -592,6 +768,21 @@ class TelloDroneAdapter(DronePlugin):
         await self._land()
 
     async def _brake(self, timeout_sec: float) -> None:
+        if self._landing_pending or (self._active is not None and self._active.skill == "LAND"):
+            raise OSError("立即降落已接管")
+        task = self._brake_task = asyncio.create_task(self._confirm_brake(timeout_sec))
+        try:
+            await task
+        except asyncio.CancelledError as exc:
+            caller = asyncio.current_task()
+            if self._landing_pending and caller is not None and not caller.cancelling():
+                raise OSError("立即降落已接管") from exc
+            raise
+        finally:
+            if self._brake_task is task:
+                self._brake_task = None
+
+    async def _confirm_brake(self, timeout_sec: float) -> None:
         link = self._link()
         self._braking = True
         self._manual_at = None
@@ -613,13 +804,19 @@ class TelloDroneAdapter(DronePlugin):
 
     async def _interrupt(self, timeout_sec: float) -> None:
         command = self._active
+        if self._landing_pending or (command is not None and command.skill == "LAND"):
+            raise OSError("立即降落已接管")
         try:
             await self._cancel_task(self._action)
             await self._brake(timeout_sec)
         except (OSError, TimeoutError, asyncio.CancelledError) as exc:
-            self._fault = True
-            if command is not None:
-                self._finish(command, "FAILED", f"Tello 刹停未确认：{str(exc) or '等待遥测超时'}")
+            if self._landing_pending:
+                if command is not None:
+                    self._finish(command, "PREEMPTED", "Tello 降落接管")
+            else:
+                self._fault = True
+                if command is not None:
+                    self._finish(command, "FAILED", f"Tello 刹停未确认：{str(exc) or '等待遥测超时'}")
             raise
         else:
             self._fault = False
@@ -630,8 +827,15 @@ class TelloDroneAdapter(DronePlugin):
 
     async def cancel_skill(self, cmd_id: str, timeout_sec: float = 3.0) -> bool:
         async with self._stop_lock:
-            if self._active is None or self._active.cmd_id != cmd_id:
+            command = self._active
+            if command is None or command.cmd_id != cmd_id or self._landing_pending:
                 return False
+            if command.skill == "HOVER" and self._fresh():
+                # HOVER 只是在协程里等待，机身仍由飞控悬停，无在途移动指令要刹停。
+                await self._cancel_task(self._action)
+                self._finish(command, "PREEMPTED", "Tello 悬停等待已取消")
+                await self._publish()
+                return True
             try:
                 await self._interrupt(timeout_sec)
             except (OSError, TimeoutError):

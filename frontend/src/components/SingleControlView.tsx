@@ -39,8 +39,10 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
   const [cameraId, setCameraId] = useState('');
   const [armedId, setArmedId] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [pollError, setPollError] = useState('');
   const [mapNotice, setMapNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [landingId, setLandingId] = useState<string | null>(null);
   const [draft, setDraft] = useState({ x: '', y: '', z: '', yaw: '', speed: '1.5' });
   const [takeoffHeight, setTakeoffHeight] = useState('2.5');
   const [hoverSec, setHoverSec] = useState('');
@@ -54,13 +56,17 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
   const setArmed = useCallback((value: boolean) => setArmedId(value && id ? id : null), [id]);
   const state = armed && wire?.id === id && wire.state ? wire.state : entry?.telemetry ?? null;
   const available = Boolean(state && entry?.connection_status === 'CONNECTED' && !['OFFLINE', 'FAULT'].includes(state.status));
-  const rcBlockedReason = running ? '任务运行中，摇杆已锁定。' : !entry ? '请选择已激活的无人机。'
-    : !entry.manual_control_supported ? '当前适配器不支持虚拟遥控。' : !available ? '遥测不可用，摇杆已锁定。' : undefined;
+  const priorityLand = entry?.priority_land_supported === true;
+  const defaultTakeoffHeight = entry?.default_manual_takeoff_altitude_m ?? 2.5;
+  const rcLockReason = running ? '任务运行中，摇杆已锁定。' : !entry ? '请选择已激活的无人机。'
+    : !entry.manual_control_supported ? '当前适配器不支持虚拟遥控。' : undefined;
+  const rcBlockedReason = rcLockReason ?? (!armed && !available ? '遥测不可用，摇杆已锁定。' : undefined);
   const stepsSupported = entry?.single_command_supported ?? entry?.manual_control_supported ?? false;
   const controlsLocked = running || busy || !available || !stepsSupported;
   const items = history?.id === id ? history.items : [];
   const activeCommand = armed && wire?.id === id ? wire.command : history?.id === id ? history.active : null;
-  const recent = activeCommand ?? items[0] ?? null;
+  const canLandNow = priorityLand && landingId !== id && activeCommand?.skill_name !== 'LAND';
+  const recent = activeCommand ?? items.find(command => command.status !== 'RUNNING') ?? null;
   const x = numberOrUndefined(draft.x), y = numberOrUndefined(draft.y), z = numberOrUndefined(draft.z);
   const yaw = numberOrUndefined(draft.yaw), speed = numberOrUndefined(draft.speed);
   const target: PointENU | undefined = x !== undefined && y !== undefined && z !== undefined && z >= 0
@@ -76,25 +82,36 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
   const mode: ViewMode = mapMode === 'cesium-3d' ? '3d' : '2d';
 
   useEffect(() => {
-    setArmedId(null); setWire(undefined); setPicking(false); setError('');
+    setArmedId(null); setWire(undefined); setPicking(false); setError(''); setPollError('');
     setDraft({ x: '', y: '', z: '', yaw: '', speed: '1.5' });
     setCameraId(id);
   }, [id]);
 
   useEffect(() => {
-    if (rcBlockedReason) setArmedId(null);
-  }, [rcBlockedReason]);
+    setTakeoffHeight(String(defaultTakeoffHeight));
+  }, [id, defaultTakeoffHeight]);
 
   useEffect(() => {
-    if (!id || !stepsSupported) return;
+    if (!armed) return;
+    if (rcLockReason) { setArmedId(null); return; }
+    if (available) return;
+    const timer = window.setTimeout(() => setArmedId(null), 1500);
+    return () => window.clearTimeout(timer);
+  }, [armed, available, rcLockReason]);
+
+  useEffect(() => {
+    if (!id || !stepsSupported) { setPollError(''); return; }
     let stopped = false;
     let timer: number;
     async function poll() {
       try {
         const result = await api.commands(id);
-        if (!stopped) setHistory({ id, items: result.commands, active: result.active });
+        if (!stopped) {
+          setHistory({ id, items: result.commands, active: result.active });
+          setPollError('');
+        }
       } catch (failure) {
-        if (!stopped) setError(errorText(failure));
+        if (!stopped) setPollError(errorText(failure));
       } finally {
         if (!stopped) timer = window.setTimeout(poll, 450);
       }
@@ -119,6 +136,21 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
     });
   }
 
+  function landNow() {
+    if (!canLandNow) return;
+    setArmed(false);
+    setLandingId(id);
+    setError('');
+    void api.command(id, 'LAND', {}).then(command => {
+      setHistory(previous => ({
+        id, active: command.status === 'RUNNING' ? command : null,
+        items: [command, ...(previous?.id === id ? previous.items.filter(item => item.cmd_id !== command.cmd_id) : [])],
+      }));
+    }).catch(failure => setError(errorText(failure))).finally(() => {
+      setLandingId(current => current === id ? null : current);
+    });
+  }
+
   function emergency(mode: 'HOVER' | 'RTL') {
     setArmed(false);
     void act(() => api.emergency(id, mode));
@@ -137,7 +169,7 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
   function pick(point: PointENU) {
     if (!picking || controlsLocked) return;
     setDraft(previous => ({ ...previous, x: point.x.toFixed(2), y: point.y.toFixed(2),
-      z: previous.z || Math.min(frame.max_alt, Math.max(frame.min_alt, state?.pose.z || 2.5)).toFixed(2) }));
+      z: previous.z || Math.min(frame.max_alt, Math.max(frame.min_alt, state?.pose.z || defaultTakeoffHeight)).toFixed(2) }));
     setPicking(false);
   }
 
@@ -162,6 +194,7 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
     </nav>
     <aside className="control-cockpit" aria-label="单机操控舱">
       <header className="os-section-head"><h1>单机控制</h1>
+        {priorityLand && <button className="danger" disabled={!canLandNow} onClick={landNow}>立即降落</button>}
         {collapsed && armed && <button aria-label="释放虚拟遥控" onClick={() => setArmed(false)}>释放虚拟遥控</button>}
         <button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>{collapsed ? '展开操控舱' : '折叠操控舱'}</button></header>
       {running && <p className="operation-lock" role="status">全局任务运行中，单机控制已锁定</p>}
@@ -189,12 +222,13 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
             {state.payloads.length > 0 && <div className="fleet-tags" aria-label="载荷">{state.payloads.map(payload => <span key={payload}>{payload}</span>)}</div>}
           </> : <p className="muted">当前无人机遥测不可用。</p>}
           <div className="control-stops">
-            <button className="danger" disabled={busy || running || !state} onClick={() => emergency('HOVER')}>悬停急停</button>
-            <button className="danger" disabled={busy || running || !available || !stepsSupported}
+            <button className="danger" disabled={busy || running || !state || priorityLand && !canLandNow}
+              onClick={() => emergency('HOVER')}>悬停急停</button>
+            <button className="danger" disabled={busy || running || !available || !stepsSupported || priorityLand && !canLandNow}
               onClick={() => emergency('RTL')}>一键返航</button>
           </div>
         </>}
-        <VirtualRcPad key={id} droneId={id} drone={state} blockedReason={rcBlockedReason} armed={armed}
+        <VirtualRcPad key={id} droneId={id} drone={state} available={available} blockedReason={rcBlockedReason} armed={armed}
           setArmed={setArmed} command={recent} receive={(current, command) => setWire({ id, state: current, command })} />
         {entry && stepsSupported && <>
             <fieldset disabled={controlsLocked} className="control-fields">
@@ -220,6 +254,7 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
               </div>
               <div className="control-command-grid">
                 {['TAKEOFF', 'GOTO', 'HOVER', 'LAND', 'RTL', ...entry.capabilities.filter(skill => !['TAKEOFF', 'GOTO', 'HOVER', 'LAND', 'RTL'].includes(skill))]
+                  .filter(skill => !priorityLand || skill !== 'LAND')
                   .map(skill => {
                     const height = numberOrUndefined(takeoffHeight);
                     const duration = numberOrUndefined(hoverSec);
@@ -253,6 +288,7 @@ export default function SingleControlView({ fleet, selectedId, setSelectedId, fr
         </>}
         {entry && !stepsSupported && <p className="muted">此适配器未开放仿真单步指令。</p>}
         {(error || mapNotice) && <p role="alert" className="danger-text">{error || mapNotice}</p>}
+        {pollError && <p role="alert" className="danger-text">{pollError}</p>}
       </div>
     </aside>
     <CameraPanel drones={state ? [state] : []} reviewing={false} replayMode={false} selection={cameraId} setSelection={setCameraId}

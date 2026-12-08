@@ -36,6 +36,8 @@ class FleetDroneEntry(BaseModel):
     payloads: list[str]
     manual_control_supported: bool
     single_command_supported: bool
+    priority_land_supported: bool = False
+    default_manual_takeoff_altitude_m: float = 2.5
     telemetry: DroneState | None
 
 
@@ -219,6 +221,10 @@ class Fleet:
                 manual_control_supported=adapter is not None and adapter.supports_manual_control,
                 single_command_supported=adapter is not None and (
                     adapter.supports_single_commands or adapter.supports_manual_control
+                ),
+                priority_land_supported=adapter is not None and adapter.supports_priority_land,
+                default_manual_takeoff_altitude_m=(
+                    adapter.default_manual_takeoff_altitude_m if adapter is not None else 2.5
                 ),
                 telemetry=world.drones.get(key) if entry.activated else None,
             ))

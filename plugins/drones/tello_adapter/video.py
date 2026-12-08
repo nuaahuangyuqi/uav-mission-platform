@@ -6,11 +6,12 @@ from contextlib import suppress
 
 from ump.core.clock import ClockProvider
 
-from .tello_io import listen_udp
+from .tello_io import listen_udp, receive_udp
 
 logger = logging.getLogger(__name__)
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 MAX_JPEG_BYTES = 2_000_000
+MAX_PIPE_BUFFER_BYTES = 256 * 1024
 
 
 def find_ffmpeg() -> str | None:
@@ -42,7 +43,8 @@ class TelloVideo:
         sock = self._socket = listen_udp(self.port)
         self._process = await asyncio.create_subprocess_exec(
             ffmpeg, "-hide_banner", "-loglevel", "error", "-probesize", "32768", "-analyzeduration", "0",
-            "-f", "h264", "-i", "pipe:0", "-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6",
+            "-fflags", "nobuffer", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0",
+            "-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6",
             "-r", "12", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -52,13 +54,14 @@ class TelloVideo:
         self._reader = asyncio.create_task(self._read_jpegs(reader))
 
     async def _write_video(self, sock: socket.socket, writer: asyncio.StreamWriter) -> None:
-        loop = asyncio.get_running_loop()
         try:
             while True:
-                packet, source = await loop.sock_recvfrom(sock, 65535)
-                if source[0] == self.host:
+                packet, source = await receive_udp(sock, 65535)
+                if writer.is_closing():
+                    return
+                # 不等待解码器腾出管道空间，让 UDP 接收继续前进。
+                if source[0] == self.host and writer.transport.get_write_buffer_size() <= MAX_PIPE_BUFFER_BYTES:
                     writer.write(packet)
-                    await writer.drain()
         except OSError as exc:
             logger.warning("Tello 图传输入中断：%s", exc)
 

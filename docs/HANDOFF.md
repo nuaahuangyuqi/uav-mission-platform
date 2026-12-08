@@ -39,12 +39,19 @@
 | M26 | OS 主控台、集群认证、遥测隔离与单机控制 | `IN_PROGRESS` | — | PX4 双摇杆已接入，进程内 MAVLink 桩和前端构建通过。待 5× 跨进程回归、外部 SITL 与真机验收 |
 | M27 | PX4 SSH 串口直连、局域网发现与 Ubuntu 机载部署 | `DONE` | 2026-12-08 | 本地飞控桩跑通 SSH 密码接入、TCP/UDP 发现，前端构建通过，真机台架待联调 |
 | M28 | Tello 单机 Wi-Fi、室内光流和图传 | `DONE` | 2026-12-08 | 本地 UDP 飞控桩跑通发现、激活、L0、摇杆与图传管道，真机待首飞 |
+| M28_FIX1 | Tello 控制、WS 遥控及图传断连恢复 | `DONE` | 2026-12-08 | M28／M26 共 16 项通过，前端类型检查、构建及红线扫描通过 |
 
 ## 2. 本阶段交付清单与架构落点
 
 - M28 的 `plugins/drones/tello_adapter/config.py` 和清单注册室内适配器并提供 RJSF 配置 Schema。`tello_io.py` 管理 UDP 回执与状态帧。`plugin.py` 将状态帧积分为本地 ENU，映射到场地坐标并通过既有遥测绑定写入 WorldStore，同时将 L0 和摇杆转换为飞控指令。`video.py` 单独接收 UDP 图传、管理 ffmpeg 管道并缓存最近一帧 JPEG。
 - 适配器通过 `DronePlugin.uses_task_flight_limits` 请求完整场地配置，用于校验原生起飞高度和自主直线返航。平台传递场景时兼容原有适配器的坐标变换契约。已激活且遥测在线的单机可在故障时请求急停重试。
 - Tello 的地址、端口、图传及其他参数由配置模型提供默认值。`FleetManagementView.tsx` 按 Schema 的 `x-ump-advanced-config` 折叠手动配置。展开后显示实际默认值，手动接入若留空机号则采用 Schema 默认机号。
+- M28 接入修复。 `tello_io.py` 通过事件循环的 socket 可读通知接收 UDP，遥测和视频复用同一个方法，兼容 Uvicorn 使用的 uvloop。 `plugin.py` 分别报告 SDK 握手回执超时和首帧遥测超时。
+- M28 握手超时修复。`tello_io.py` 在 macOS 为默认 Tello 地址选取同网段的广播网卡，并将控制 socket 限定在该网卡。没有直连网段时，接入返回明确原因。`plugin.py` 让默认目标的扫描和接入共用本地 UDP 8889。
+- M28 立即降落。`DronePlugin.supports_priority_land` 和 `default_manual_takeoff_altitude_m` 经机群状态传到控制台。Tello 默认起飞高度为 0.8 m。操控舱标题栏的「立即降落」绕过普通指令与悬停急停的等待。此时关闭虚拟摇杆会话，拒绝其他单步动作抢占降落。
+- M28 真机遥控接管。`plugin.py` 用连续三帧离地低速遥测确认原生起飞，默认起飞无需等迟到 ACK。悬停原语的等待可直接取消，再由摇杆接管。`manual_control.py` 对被起降状态暂时拒绝的有效摇杆帧续租，仍不发送这类杆量。
+- M28_FIX1 的 `tello_io.py` 让动作、摇杆和保活共享同一个已连接 UDP socket，控制回执也走 `receive_udp()`。`plugin.py` 从电量回执和落地遥测核验控制链路，再通过 `_publish()` 把故障和恢复状态写入 `WorldStore`。`video.py` 限制解码管道堆积，适配器在控制链路空闲时回收并重启退出的解码器。
+- M28_FIX1 的 `manual_control.py` 分开计时摇杆零帧与 WS 释放，`ws_stream.py` 按当前会话所有者续租心跳。`VirtualRcPad.tsx` 在失焦时回中，断线时用零杆量重连。`SingleControlView.tsx` 给遥测恢复留 1.5 秒，并独立显示与清理轮询错误。明确开始全局任务时立即停用摇杆。
 - `FleetManagementView.tsx` 与 `api/client.ts` 为发现结果提供通用的单行和批量接入激活。单机接入后直接打开单机控制，批量接入后进入激活状态页。 `virtualRc.ts` 与 `VirtualRcPad.tsx` 独立设置并保存水平、垂直、偏航速度上限，滑块和 1/2/3 预设即时更新现有摇杆会话。
 - 桌面文件 `滨河科创园.geojson` 是虚构的 WGS84 地图样例，包含围栏、建筑、禁飞区、水系、道路和地标，共 63 个要素。
 
@@ -195,6 +202,8 @@
 
 - M28 从仓库根目录运行 `./scripts/launch.py -c launch.tello.yaml`。后端 8000、前端 5173，使用 `realtime` 和 `experiments/tello_platform_state.db`。Tello 默认 `192.168.10.1`，SDK 控制 UDP 8889，本地状态 8890、图传 11111。 `UMP_TELLO_DISCOVER_HOST` 只覆盖扫描目标。
 - `TelloDroneAdapter.bind_telemetry(*, clock, world_store)` 复用平台绑定。 `state_in_frame(frame)` 和 `update_frame(frame)` 对原始积分位姿及起飞点做刚体变换。 `fetch_camera_frame("rgb")` 返回 JPEG 字节和 `image/jpeg`。发现结果沿用 `DiscoveredDrone`，`POST /api/fleet/connect` 同时传 `auto_authenticate=true` 和 `auto_activate=true` 即可接入激活。
+- M28_FIX1 的 `await TelloIO.request(message, timeout, *, idle_for=0.0, priority=False) -> bool` 在收到有效回执后返回 `True`，锁内复查空闲条件后跳过请求时返回 `False`。`priority=True` 供优先降落跳过电量冲刷，终态由落地遥测确认。REST 遥控 0.6 秒闲置后归零并释放。WS 自最后一次发给飞控的杆量计时 0.6 秒归零，自最后一帧有效遥控消息或 `ping` 计时 3.0 秒释放，随后关闭码为 `4409`。
+- 对声明支持立即降落的已激活适配器，`POST /api/drones/{id}/commands` 的 `{"skill_name":"LAND"}` 走紧急分支，遥测过期时仍尝试发送。在全局任务中会中止涉及这架机的任务。HTTP 202 表示降落指令进入执行，终态从 `GET /api/drones/{id}/commands` 读取。
 - M27 新接口 `DronePlugin.discover(*, timeout_sec: float = 2.5) -> list[DiscoveredDrone]` 默认返回空列表。`POST /api/fleet/discover` 的请求体可省略，支持 `timeout_sec`（0.5–10 秒）和 `plugin_ids`。发现结果的 `plugin_id`、`config` 连同用户填写的 `drone_id` 可直接送入 `POST /api/fleet/connect`。
 - PX4 地址支持 `ssh://user@host` 和 `ssh://user@host:22/dev/ttyACM0?baud=921600`。真机沿用 `UMP_CLOCK_MODE=realtime`、后端 8000 和前端 5173。Ubuntu 转发入口为 `python3 /opt/ump-onboard/px4_mavlink_onboard.py --device auto --baud 921600`，默认 TCP 5760、UDP 广播 14550。Wi-Fi 单次检查用 `/opt/ump-onboard/wifi_roam_priority.sh --once`，环境选项为 `WIFI_IFACE`、`CHECK_INTERVAL_SEC` 与 `PREEMPT_HIGHER_PRIORITY`。安装命令见 `docs/onboard_ubuntu/README.md`。
 - SSH 密码用现有接入 API 的 `config.ssh_password` 可选字符串传入。留空使用公钥。SSH 登录和机群认证各沿用自己的入口。
@@ -429,6 +438,7 @@ npm run dev
 
 ## 4. 解耦与红线合规自检
 
+- M28_FIX1 的 AST 与前端文本扫描共核对 35 个后端模块、29 个插件模块、18 个仿真器 Python 模块及 39 个前端源文件。① 仿真器与后端／插件无互相导入。② 后端无具体插件导入。③ 原有机体系到 ENU 的换算边界沿用。④ 新增超时与重试沿用逻辑时钟，`time.time()` 零命中。⑤ 遥测通过 `WorldStore` 发布，规划快照与 `KBDelta` 路径沿用。⑥ 前端继续使用通用适配器能力与配置 Schema，Tello 字符串零命中。Pydantic v1 调用零命中，HTTP 响应的 `.json()` 按客户端解码调用核对。
 - M28 静态扫描通过。① Tello 插件不导入仿真器，飞控通信走标准库 UDP。② 后端经注册表和 `DronePlugin` 获取适配器，核心无具体插件导入。③ 状态与指令边界做机体系和 ENU 转换。④ 遥测、积分、保活、看门狗和超时使用 ClockProvider，扫描未发现 `time.time()`。⑤ 向 WorldStore 发布强类型遥测，规划知识库沿用 `KBDelta`。⑥ 前端无 Tello 字符串，配置与发现走通用 Schema 和 API。Pydantic 沿用 v2，零新增 Python 第三方依赖。
 - M27 六条红线自检：① SSH、TCP 与 UDP 仅传输字节，无仿真器互相导入。② 核心/API 仅经注册表与 DronePlugin 调用，无具体插件或 pymavlink 导入。③ 坐标转换继续由适配器处理，发现结果不传坐标。④ 网络探测和串口 I/O 使用单调超时，业务时钟继续注入。⑤ 机群认证和激活沿用原 WorldStore 与 KBDelta 契约。⑥ 前端按统一发现响应渲染，手动配置用已有 Schema，插件 ID 扫描零命中。PX4 目录中 `time.time()` 和 Pydantic v1 调用扫描零命中。
 - SSH 密码接入延续上述红线。密码用 Pydantic v2 的 `SecretStr`，登录通过本机套接字供 OpenSSH 一次读取。前端扫描 PX4 插件 ID 和 `ssh_password` 字段名均零命中。
@@ -482,9 +492,17 @@ npm run dev
 
 ## 5. 实跑测试与客观验收记录
 
+- M28_FIX1 单次运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py backend/tests/test_m26_fleet_control.py`，`16 passed, 1 warning in 14.21s`。包括 asyncio／uvloop 固定源端口和迟到 `ok`、忙回执与第三次连续丢包进入 `FAULT`、有效电量回执恢复、优先降落回执缺失后复核并再次起飞、0.7 秒刹停抢占、0.8 秒无杆量归零、`ping` 续租和续租后 3.1 秒释放、M26 REST 0.6 秒归零释放、解码子进程退出后重启并重新取到 JPEG。警告来自 Starlette TestClient。
+- M28_FIX1 单次运行 `cd frontend && npx tsc --noEmit && npm run build`，两步通过，Vite 用时 1.18 秒，提示主包超过 500 kB。AST 和前端文本红线扫描零命中。真机 Wi-Fi、真实 H.264 和浏览器的切窗／重连交互待联调。
 - M28 实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py backend/tests/test_m26_fleet_control.py`，`8 passed, 1 warning in 5.71s`。覆盖 UDP 发现和超时、活动连接时跳过扫描、光流积分和地面锚定、场地变换、五个 L0 原语、分段航点、并发 ID 幂等、旧回执隔离、刹停确认、保活、正偏航右转、图传分片与进程回收、缺少解码器降级、API 自动认证激活和场地限高。警告来自 Starlette TestClient。
 - 前端实跑 `cd frontend && npx tsc --noEmit && npm run build`，通过，Vite 构建耗时 1.15 秒，提示主包超过 500 kB。AST 与前端字符串红线扫描通过。`./scripts/launch.py -c launch.tello.yaml --dry-run` 确认仅启动后端和前端。图传测试以本地子进程模拟解码输出，真机飞行、固件坐标响应和实际 H.264 画面待实机联调。
 - 默认接入补充回归实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py::test_discover_connect_and_activate_through_api`，`1 passed in 1.03s`。核对插件 Schema 的高级设置标记、默认 ID、地址、三类端口及图传开关，并继续验证发现和激活。前端首次类型检查指出 Schema 默认值的类型未收窄，修正后重跑 `cd frontend && npx tsc --noEmit && npm run build` 通过，Vite 1.15 秒，仍有主包大小提示。
+- 接入 HTTP 500 修复实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py`，`7 passed in 4.16s`。在 asyncio 和 uvloop 下验证图传 UDP、无 SDK 回执及无遥测均返回带明确原因的 HTTP 503，以及超时后原机号可再次接入激活。排查时 Mac 已切到普通 Wi-Fi，待切回 Tello 后验证真实握手。
+- 已重启原配置下空闲的本地前后端。健康接口和前端首页返回 HTTP 200。对新进程发起只使用回环 UDP 的无回执探测，接入接口返回 HTTP 503 并给出 SDK 握手回执超时，机群列表保持为空。
+- 握手修复实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py`，`8 passed in 4.21s`。新增了直连网卡筛选和扫描/接入源端口一致性检查。macOS 回环实测确认 socket 成功设置接口范围并收到 UDP 回执。已重启空闲后端，Mac 当前接在 `192.168.1.0/24`，系统去往 `192.168.10.1` 的默认路由走 `utun5`。当前实例的接入 API 返回基于实测网卡的 HTTP 503 原因。切到 Tello Wi-Fi 后的真机握手仍待验证。
+- 立即降落实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py backend/tests/test_m26_fleet_control.py`，最终 `12 passed, 1 warning in 7.57s`。前两次分别修正了 UDP 桩与运行中真机的状态端口冲突，以及测试需要同时等待适配器状态和 API 历史的异步终态。覆盖抢占等待回执的起飞和悬停急停、首条降落被拒绝后的重试、遥测陈旧时发送，以及无回执但收到落地遥测时保留控制故障。前端 `npx tsc --noEmit && npm run build` 通过，Vite 1.34 秒，提示主包超过 500 kB。新降落分支仅用本地桩验证，等待用户确认真机停桨后再重启当前后端。
+- 已按用户要求运行 `./scripts/launch.py -c launch.tello.yaml --stop backend,frontend`，原控制台前后端已退出，8000 和 5173 无监听。随后运行 `./scripts/launch.py -c launch.tello.yaml --dry-run` 验证重启入口使用实时时钟并启动前后端。实际启动由用户执行。
+- 遥控接管回归运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py backend/tests/test_m26_fleet_control.py`，`12 passed, 1 warning in 10.71s`。UDP 桩覆盖起飞 ACK 缺失时遥测确认成功、早推杆拒绝期间会话续租、悬停接管、原固定端口摇杆发送、电量查询先收到旧 `ok`、立即降落回归。确认旧控制台无任务、真机离线且最后高度为零后，按 `./scripts/launch.py -c launch.tello.yaml --bg` 加载改动，后台健康接口与前端首页均返回 HTTP 200。改动后尚未实飞。
 - M27 SSH 密码补充：再次执行下列三文件 pytest 命令，得到 `26 passed, 1 skipped, 1 warning in 25.63s`。新增用例通过真实本机 askpass 辅助进程向 SSH 桩传入带空格和 Unicode 的密码，验证单次读取、无明文进程参数或环境、非 SSH 连接拒绝密码且响应脱敏、机群内存与 SQLite 配置过滤。首次用例在测试线程中访问了服务线程的 SQLite 对象，改为在服务线程读取后通过。TypeScript、Vite（1.33 秒）和 RJSF 密码输入渲染断言通过。实际 Ubuntu SSH 密码登陆待台架确认。
 
 - M27 最终运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m27_px4_discovery_and_ssh.py backend/tests/test_m24_px4_mavlink_adapter.py backend/tests/test_m26_fleet_control.py -q`，结果 `25 passed, 1 skipped, 1 warning in 25.23s`。覆盖 SSH 地址校验、伪 SSH 子进程的遥测/起飞/航点/回收及 stderr 透传，回环 TCP 5760 和 UDP 主动/被动发现、插件单独失败、发现配置直接提交为待认证机群，以及 Bash `bash -n` 和机载 Python `py_compile`。跳过项为未配置 `PX4_MAVLINK_URL` 的外部 SITL，警告来自 Starlette TestClient。
@@ -657,8 +675,12 @@ npm run dev
 
 ## 6. 实现决策说明与下一阶段衔接提示
 
-- M28 连接时用首帧偏航校准起飞航向，位置积分留在执行端本地系，切换场地只替换映射。锚点和巡航速度在适配器配置表单调整。Tello 的 `stop` 需等待新鲜低速遥测才能确认，回执超时或取消时换 UDP 源端口隔离迟到回执。航段同时受 SDK 5 米单轴限制和单段运动时长约束。光流会累积漂移，返航沿经围栏校验的直线返回后降落。首次实机检查见 `plugins/drones/tello_adapter/README.md`。
+- M28_FIX1 的固定端口上，普通动作超时或被取消后用 0.8 秒电量查询隔开迟到 `ok`，优先降落直接发送并以新鲜遥测为准。SDK 动作 ACK 没有 ID，冲刷依赖数值回应把旧回执隔开。`plugin.py` 的 `KEEPALIVE_*` 与 `LINK_RETRY_SEC` 控制 2 秒保活超时、连续 3 次失联门槛及故障探针退避。故障期间在遥测仍新鲜时用 `battery?` 复查当前 SDK 会话。
+- 图传最多重启 3 次，每次间隔至少 2 秒，配额在下次连接重置。`VIDEO_RETRY_*` 在 `plugin.py`，256 KiB 管道阈值在 `video.py`。遥控两级超时在 `manual_control.py`，断线退避 300／800／1500 ms 在 `VirtualRcPad.tsx`，收到服务端快照后重置重试次数。
+- M28 连接时用首帧偏航校准起飞航向，位置积分留在执行端本地系，切换场地只替换映射。锚点和巡航速度在适配器配置表单调整。Tello 的 `stop` 需等待新鲜低速遥测才能确认。航段同时受 SDK 5 米单轴限制和单段运动时长约束。光流会累积漂移，返航沿经围栏校验的直线返回后降落。首次实机检查见 `plugins/drones/tello_adapter/README.md`。
 - Tello 与官方 `Tello3.py` 示例使用相同的 Wi-Fi UDP SDK 握手。切换到本版后重启后端以读取新的 Schema。日常接入可直接扫描并激活，仅在调整设备参数时打开高级设置。 [官方 Tello SDK 2.0 中文说明](https://dl-cdn.ryzerobotics.com/downloads/Tello/Tello_SDK_2.0_%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.pdf#page=2)
+- 真机事件中，2.5 m 起飞指令发出后，下一条指令先进入旧的刹停流程并返回 HTTP 409。后来悬停急停返回 503，遥测在最后一次 0.65 m 高度读数后掉线。新分支先发原地 `land`，用新收到的连续落地遥测确认，而不是沿用取消指令的刹停回执。遥测断流或控制链路报错时停止 SDK 保活，给机载失联保护留出条件。
+- 后一次 0.8 m 实飞中，命令历史有两次起飞分别用时约 6.5 和 8.8 秒，末次起飞等待 13 秒后进入 3 秒刹停超时。18:22:07 的后端日志记录 `battery?` 收到 `ok` 后误置故障。修复将离地停稳定义与 SDK ACK 分开，避免两类回执问题阻断手控接管。
 - 滨河科创园的围栏与建筑采用单外环 `Polygon`。禁飞区在 `properties.frame.no_fly_zones` 定义，同时提供 `MultiPolygon` 供 GIS 显示。UMP 解析器只从要素中读取 `Polygon`，因此带岛屿挖孔的河道、湿地、道路及地标保留为 GIS 图层。
 
 - M27 按飞控地址与系统编号聚合同机发现结果，优先 TCP，其次主动 UDP，最后固定 UDP 监听。被动心跳可以触发源地址的 TCP 验证，避免机载广播被误当作双向连接。前端默认扫描 1 秒，API 默认 2.5 秒，单台 TCP 探测最多 0.4 秒。扫描全程不持平台锁。
@@ -668,7 +690,7 @@ npm run dev
 
 - 双摇杆左侧固定 WASD，右侧固定 IJKL，方向键为右杆别名。Mode 1 / 2 仅调整各杆对应的升降和前后轴。切换目标机或失去遥控许可时释放本机遥控。PX4 与仿真器复用同一页面和键位。
 - PX4 与倍速仿真共用后端时，默认 3 个逻辑秒的心跳阈值在 5× 下相当于约 0.6 个真实秒。`SimClock` 断开仿真源后仍按上次倍率外推。真机联调可在 `launch.yaml` 将 `backend.clock_mode` 设为 `realtime` 再启动后端，实时心跳仍保留原有超时保护。
-- M26_FIX1 的零杆帧维持连接。收到新单步指令时，执行端先退出当前速度控制，浏览器仍可通过同一个会话用非零帧抢占航点。Space 回中并请求取消当前仿真单步。切换模块、失焦、页面隐藏和关闭遥控均触发零帧与会话清理。
+- M26_FIX1 的零杆帧维持连接。收到新单步指令时，执行端先退出当前速度控制，浏览器仍可通过同一个会话用非零帧抢占航点。M28_FIX1 后 Space 回中，并在有运行中的单步指令时请求取消。窗口失焦只回中，隐藏页面、切换模块或停用遥控时同时清理会话。
 - PX4 摇杆要求实时时钟、已解锁并离地、新鲜本地位置及航向、由 UMP 持有 Offboard。摇杆复用既有设定点循环，零杆或 0.6 秒断流后锁定最新本地位姿。失去遥测或飞控退出 Offboard 时停发；飞手接管后沿用 M24 的人工接管锁存。M26 继续标记 `IN_PROGRESS`，等待外部飞行验证。
 - M26 新入口默认先进入待认证和未激活状态。旧 SQLite 机群记录迁移后同样待认证。历史 `Platform.connect_drones` 与 `POST /api/drones/connect` 省略激活选项时，在未配置认证密钥的环境继续自动握手并激活。配置密钥后通过集群接口提交认证，再单独激活。
 - 仿真虚拟遥控看门狗使用 0.6 逻辑秒，前端连接打开后约 18 Hz 发送并在失焦、切页或释放时归零。紧急停止以运动执行端回执为准，在途启动指令凭 `cmd_id` 保留 `PREEMPTED` 终态。
