@@ -150,3 +150,18 @@
   --map-ctrl-compass-label: rgba(31, 45, 61, 0.78);
   --map-ctrl-compass-needle-s: rgba(31, 45, 61, 0.55);
 }
+
+:root[data-theme='dark'] {
+  --os-canvas: #081322;
+  --os-card: #102238;
+  --os-line: #24415b;
+  --os-glow: #103747;
+  --rc-ring: #54d9cf;
+}
+:root[data-theme='light'] {
+  --os-canvas: #edf4f8;
+  --os-card: #ffffff;
+  --os-line: #bdd0dd;
+  --os-glow: #d3e9ee;
+  --rc-ring: #16877f;
+}

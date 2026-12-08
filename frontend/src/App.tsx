@@ -6,7 +6,12 @@ import { transformOf } from './components/AlignmentPreview';
 import CameraPanel from './components/CameraPanel';
 import { Badge, entityDetail, MonitorPanel, ScenePanel, TimelinePanel, toolNames } from './components/ConsolePanels';
 import type { MonitorTab, SceneTab } from './components/ConsolePanels';
-import { ConnectionsDialog, Modal, NoFlyZones, SiteDialog } from './components/Dialogs';
+import { Modal, NoFlyZones, SiteDialog } from './components/Dialogs';
+import OsHeader from './components/OsHeader';
+import type { OsView } from './components/OsHeader';
+import HomePortal from './components/HomePortal';
+import FleetManagementView from './components/FleetManagementView';
+import SingleControlView from './components/SingleControlView';
 import MissionDrawer from './components/MissionDrawer';
 import type { DrawerLocation } from './components/MissionDrawer';
 import DispatchCard from './components/DispatchCard';
@@ -19,7 +24,7 @@ import { geometryFields } from './components/SchemaForm';
 import type { PickMapPoint } from './components/SchemaForm';
 import MapSurface, { engines, makeRegistry } from './map/MapSurface';
 import type { Basemap, CameraInfo, CursorInfo, DrawTool, EntitySelection, Layers, MapSceneSnapshot, ViewMode } from './map/types';
-import type { ClockMode, Config, ConnectRequest, Drone, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, Obstacle, PlanNode, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
+import type { ClockMode, Config, Drone, ExternalMap, FleetEntry, FleetTransform, Frame, Health, Issue, MissionRequest, Obstacle, PlanNode, PluginGroups, PointENU, RecoveryAction, Selection, SpatialTaskItem, Validation, XY } from './types';
 import { clockLabel, online, statusLabel } from './utils/labels';
 import { drawingMetrics } from './utils/geo';
 import { useAirspaceDraft } from './state/useAirspaceDraft';
@@ -61,6 +66,11 @@ function savedRun(id: string): RunContext | undefined {
 }
 
 export default function App() {
+  const [view, setView] = useState<OsView>('home');
+  const [fleet, setFleet] = useState<FleetEntry[]>([]);
+  const [fleetError, setFleetError] = useState('');
+  const [controlId, setControlId] = useState('');
+  const fleetVersion = useRef(0);
   const [saved] = useState(savedMission);
   const presets = usePresets();
   const [registry] = useState(makeRegistry);
@@ -92,7 +102,7 @@ export default function App() {
   const [checked, setChecked] = useState<{ key: string; result: Validation }>();
   const [drawer, setDrawer] = useState(false);
   const [location, setLocation] = useState<DrawerLocation>({ section: 'task' });
-  const [dialog, setDialog] = useState<'site' | 'launch' | 'connections' | 'plugin-health' | null>(null);
+  const [dialog, setDialog] = useState<'site' | 'launch' | 'plugin-health' | null>(null);
   const [siteFocus, setSiteFocus] = useState<string>();
   const [health, setHealth] = useState<Health>();
   const [restoring, setRestoring] = useState(true);
@@ -233,6 +243,27 @@ export default function App() {
     }).finally(() => { pendingRefresh.current = undefined; });
     return pendingRefresh.current = { generation, result };
   }
+  async function refreshFleet() {
+    const generation = ++fleetVersion.current;
+    try {
+      const entries = await api.fleet();
+      if (fleetVersion.current === generation) { setFleet(entries); setFleetError(''); }
+      return entries;
+    } catch (reason) {
+      if (fleetVersion.current === generation) setFleetError(errorText(reason));
+      throw reason;
+    }
+  }
+  function fleetChanged(entries: FleetEntry[]) {
+    fleetVersion.current++;
+    setFleet(entries);
+    setFleetError('');
+    refreshSequence.current++;
+    if (!run.running) void refresh();
+  }
+  function switchView(next: OsView) {
+    setDialog(null); setMenu(undefined); setView(next);
+  }
   async function refresh(announce = false): Promise<Drone[] | undefined> {
     const generation = refreshSequence.current;
     try {
@@ -294,6 +325,16 @@ export default function App() {
   }, []);
   const fastTelemetry = restDrones.some(needsFastTelemetry);
   useEffect(() => {
+    let closed = false;
+    let timer: number;
+    async function poll() {
+      await refreshFleet().catch(() => undefined);
+      if (!closed) timer = window.setTimeout(poll, view === 'control' ? 250 : 1500);
+    }
+    void poll();
+    return () => { closed = true; window.clearTimeout(timer); };
+  }, [view]);
+  useEffect(() => {
     if (run.running || replayMode) { refreshSequence.current++; return; }
     if (runFrame && run.id) setTelemetryFrame(runFrame);
     const interval = fastTelemetry ? 240 : 2000;
@@ -334,12 +375,14 @@ export default function App() {
   }, [task, taskCompatible, frame.mode]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('ump-theme', theme); }, [theme]);
   useEffect(() => {
-    const measure = () => setSafeTop(Math.ceil(header.current!.getBoundingClientRect().bottom) + 8);
+    const bar = header.current;
+    if (!bar) return;
+    const measure = () => setSafeTop(Math.ceil(bar.getBoundingClientRect().height) + 8);
     const observer = new ResizeObserver(measure);
-    observer.observe(header.current!);
+    observer.observe(bar);
     measure();
     return () => observer.disconnect();
-  }, []);
+  }, [view]);
   useEffect(() => {
     if (fitNext.current) { fitNext.current = false; registry.active?.fitScene(); }
   }, [frame, replayContext, registry]);
@@ -450,7 +493,7 @@ export default function App() {
   const undoPoint = () => setDraft(previous => previous.slice(0, -1));
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if (replayMode || event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || dialog) return;
+      if (view !== 'mission' || replayMode || event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || dialog) return;
       if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
       if (event.key === 'Escape') {
         setMenu(undefined);
@@ -520,7 +563,7 @@ export default function App() {
       notify('已保存并激活 ' + imported.name);
     });
   }
-  function open(which: 'site' | 'connections') {
+  function open(which: 'site') {
     if (replayMode) return;
     setError(''); setDialog(which); setMenu(undefined); setSiteFocus(undefined);
   }
@@ -562,16 +605,6 @@ export default function App() {
     setPlannerValue({});
     setTaskId(id);
     setTaskValue({});
-  }
-  function connect(body: ConnectRequest) {
-    void mapAction(async () => {
-      refreshSequence.current++;
-      await api.connect(body);
-      refreshSequence.current++;
-      if (activeMap) setTelemetryFrame(activeMap.frame);
-      await refresh();
-      notify('机群连接已更新');
-    });
   }
   function recoverDrone(id: string, action: RecoveryAction) {
     if (reviewing || replayMode) return;
@@ -752,10 +785,22 @@ export default function App() {
   const chosen = entityDetail(selection, drones, targets, sceneItems, obstacles);
   const metrics = drawingMetrics(draft);
   const toggleFocus = () => setFocused(value => !value);
-  return <main className={'console' + (drawerOpen ? ' with-drawer' : '')} style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
+  const restoringRun = restoring && !!health?.active_run_id;
+  return <div className="os-shell">
+    <OsHeader view={view} navigate={switchView} theme={theme} toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+      clock={health?.clock_mode} connected={fleet.length} activated={fleet.filter(drone => drone.activated).length}
+      running={run.running || restoringRun} state={restoringRun ? '同步中' : run.log.state} />
+    <div className="os-content">
+    {view === 'home' && <HomePortal fleet={fleet} site={activeMap?.name ?? '内联场地'} runState={run.log.state}
+      navigate={switchView} error={fleetError} />}
+    {view === 'fleet' && <FleetManagementView entries={fleet} plugins={plugins.drone} running={run.running || restoringRun}
+      refresh={refreshFleet} onChange={fleetChanged} error={fleetError}
+      openControl={id => { setControlId(id); switchView('control'); }} />}
+    {view === 'control' && <SingleControlView fleet={fleet} selectedId={controlId} setSelectedId={setControlId}
+      frame={baseFrame} obstacles={activeMap?.obstacles ?? emptyObstacles} theme={theme} running={run.running || restoringRun}
+      openFleet={() => switchView('fleet')} />}
+    {view === 'mission' && <main className={'console' + (drawerOpen ? ' with-drawer' : '')} style={{ '--safe-top': safeTop + 'px' } as CSSProperties}>
     <header className="command-bar" ref={header}>
-      <div className="brand"><span className="brand-icon"><Icon name="drone" size={26} /></span>
-        <div><strong>UMP · 航迹控制台</strong><small>多无人机任务控制台</small></div></div>
       <div className="command-group command-setup">
         <button disabled={replayMode} aria-expanded={drawerOpen} aria-controls="mission-drawer" onClick={() => { setDrawer(value => !value); setMenu(undefined); }}>
           <Icon name="config" />任务编排</button>
@@ -768,8 +813,8 @@ export default function App() {
           <span>{activeMap?.name ?? '内联场地'}</span><Badge state={run.log.state} /></button>}
       </div>
       <div className="command-group command-options">
-        {!replayMode && <button className="online-pill" onClick={() => open('connections')} title="服务与连接">
-          <i className={liveDrones.some(online) ? 'online' : ''} />{liveDrones.filter(online).length}/{liveDrones.length} 在线</button>}
+        {!replayMode && <button className="online-pill" onClick={() => switchView('fleet')}>
+          <i className={liveDrones.some(online) ? 'online' : ''} />已激活可用 {liveDrones.filter(online).length} 架 · 管理机群</button>}
         {replayContext ? <span className="pill">{clockLabel(replayContext.clockMode)}</span> :
           health && <span className="pill" title={health.loaded_plugins + ' 个插件已加载'}>{clockLabel(health.clock_mode)}</span>}
         {!replayMode && health?.status === 'degraded' && !!health.plugin_errors.length &&
@@ -777,7 +822,6 @@ export default function App() {
         <select aria-label="地图引擎" value={engine} onChange={event => { setEngine(event.target.value); setMenu(undefined); }}>
           {engines.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select>
-        <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
       </div>
       <div className="command-group command-layout" aria-label="浮动面板管理">
         {([['left', '场景'], ['right', '监控'], ['bottom', '时间轴'], ['camera', '相机']] as [Panel, string][]).map(([id, label]) =>
@@ -912,7 +956,8 @@ export default function App() {
     </footer>
     </div>
     {menu && run.running && !reviewing && <DispatchCard key={menu.x + ':' + menu.y + ':' + menu.point.x + ':' + menu.point.y}
-      menu={menu} safeTop={safeTop} altitude={boundedAlt(displayFrame)} choices={choices} close={() => setMenu(undefined)} submit={inject} />}
+      menu={menu} safeTop={safeTop + (header.current?.getBoundingClientRect().top ?? 0)} altitude={boundedAlt(displayFrame)}
+      choices={choices} close={() => setMenu(undefined)} submit={inject} />}
     {toast && <aside className={'toast ' + (toast.warn ? 'warn' : '')} role="status"><span>{toast.text}</span>
       <button aria-label="关闭提示" onClick={() => setToast(undefined)}>×</button></aside>}
     <MissionDrawer open={drawerOpen} close={() => setDrawer(false)} location={location} navigate={navigate}
@@ -953,13 +998,13 @@ export default function App() {
         <div><dt>监控器</dt><dd>{monitors.map(entry => compatible.monitor.find(plugin => plugin.id === entry.plugin_id)?.name || entry.plugin_id).join('、') || '未手动配置'}</dd></div>
       </dl>
     </Modal>}
-    {dialog === 'connections' && <ConnectionsDialog close={() => setDialog(null)} connect={connect} refresh={() => void refresh(true)}
-      busy={busy || restoring} error={error} plugins={plugins.drone} drones={liveDrones} running={run.running} />}
     {dialog === 'plugin-health' && health && <Modal title="插件加载失败" onClose={() => setDialog(null)}>
       <div className="plugin-errors">{health.plugin_errors.map(({ path, plugin_id, error }, index) =>
         <article className="telemetry" key={path + ':' + index}>
           {plugin_id && <strong>{plugin_id}</strong>}<code>{path}</code><p>{error}</p>
         </article>)}</div>
     </Modal>}
-  </main>;
+    </main>}
+    </div>
+  </div>;
 }

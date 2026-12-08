@@ -29,7 +29,7 @@ python_bin: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python
 #    - skip : 保持原状（既不关闭也不启动）
 # ------------------------------------------------------------
 services:
-  simulator: start
+  simulator: stop
   backend: start
   frontend: start
 
@@ -142,7 +142,7 @@ backend:
   host: 127.0.0.1
   port: 8000                         # 若修改端口，请同步更新 frontend/vite.config.mts 中的代理地址
   startup_timeout_sec: 15
-  clock_mode: sim                    # sim | realtime
+  clock_mode: realtime                    # sim | realtime
   auto_connect_sim: true             # 启动时是否自动连接仿真机群
   sync_sim_drones: true              # true 时自动将 UMP_DEFAULT_DRONES 同步为当前仿真器机群
   reload: false                      # 是否启用 uvicorn --reload 热重载

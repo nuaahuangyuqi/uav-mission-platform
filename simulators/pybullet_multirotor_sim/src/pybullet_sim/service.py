@@ -17,7 +17,7 @@ from starlette.websockets import WebSocketDisconnect
 from .camera import Camera, CameraFrame
 from .flight import CONTROL_HZ, BusyDrone, Drone, Fleet, angle
 from .scene import XYZ
-from .wire import CACHE_LIMIT, CommandId, DroneConfiguration, EmergencyRequest, ExecuteRequest, FleetConfiguration
+from .wire import CACHE_LIMIT, CommandId, DroneConfiguration, EmergencyRequest, ExecuteRequest, FleetConfiguration, ManualControl
 
 TELEMETRY_PERIOD = 1 / 5
 DEFAULT_PREVIEW_HZ = 10.0
@@ -221,11 +221,17 @@ def create_app(sim: Simulation, exported_map: dict[str, Any]) -> FastAPI:
     async def query(drone_id: str, cmd_id: str) -> dict[str, Any]:
         return await sim.call(fleet.query, drone_id, cmd_id)
 
+    @app.post("/drones/{drone_id}/manual_control")
+    async def manual_control(drone_id: str, request: ManualControl) -> dict[str, bool]:
+        await sim.call(fleet.set_manual_control, drone_id, request)
+        return {"accepted": True}
+
     @app.post("/drones/{drone_id}/emergency_stop")
     async def stop(drone_id: str, request: EmergencyRequest) -> dict[str, bool]:
         drone = next((state for state in sim.snapshot().drones if state["drone_id"] == drone_id), {})
         cmd_id = drone.get("active_cmd_id") or "-"
         return await sim.call(fleet.emergency_stop, drone_id, request.mode,
+                              pending_cmd_ids=request.pending_cmd_ids,
                               log_context=f"drone_id={drone_id} cmd_id={cmd_id} skill_name={request.mode}")
 
     @app.get("/world/export_map")

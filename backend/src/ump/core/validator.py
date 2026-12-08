@@ -216,6 +216,28 @@ class Validator:
         skill, steps, _ = self._prepare(node, frame, area, drone, _resume_from(node, kb), result)
         return result, skill, steps
 
+    def validate_manual_command(self, node: PlanNode, frame: FrameConfig, kb: WorldKB) -> ValidationResult:
+        result, _, _ = self.prepare_execution(node, frame, kb)
+        if result.ok and node.skill_name == "GOTO":
+            drone = kb.drones[node.drone_id]
+            target = PointENU.model_validate(node.skill_params)
+            _flight_area(frame, result, kb).check_segment(
+                (drone.pose.x, drone.pose.y), (target.x, target.y), node.node_id, result,
+            )
+        return result
+
+    @staticmethod
+    def validate_manual_velocity(start: PointENU, end: PointENU, frame: FrameConfig) -> ValidationResult:
+        result = ValidationResult()
+        area = _flight_area(frame, result)
+        if end.z > frame.max_alt and end.z > start.z:
+            result.add("ALTITUDE_OUT_OF_RANGE", "rc", "遥控方向超出场地限高")
+        if (start.x, start.y) != (end.x, end.y):
+            area.check_segment((start.x, start.y), (end.x, end.y), "rc", result)
+        else:
+            area.check_geometry(Point(end.x, end.y), "rc", result)
+        return result
+
     def _capability(self, name: str, drone: DroneState) -> Capability | None:
         skill = self._registry.get_skill(name)
         native = skill.can_native_execute(list(drone.capabilities)) if skill else name in drone.capabilities

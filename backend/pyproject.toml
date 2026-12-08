@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "uav-mission-platform"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.0", "pyyaml", "pyproj", "shapely"]
+dependencies = ["pydantic>=2.0", "pyyaml", "pyproj", "shapely", "pymavlink"]
 
 [project.optional-dependencies]
 services = ["fastapi", "uvicorn", "httpx", "websockets"]

@@ -1,4 +1,4 @@
-import type { Config, ConnectRequest, Drone, DroneCameraInfo, ExternalMap, FleetTransform, Frame, Health, Issue, MissionRequest, MissionStatus, PluginGroups, RecoveryAction, Validation } from '../types';
+import type { Config, ConnectRequest, DiscoveredDrone, Drone, DroneCameraInfo, ExternalMap, FleetEntry, FleetTransform, Frame, Health, Issue, MissionRequest, MissionStatus, PluginGroups, RecoveryAction, SingleCommand, Validation } from '../types';
 import { readableMessage } from '../utils/labels';
 
 export class ApiError extends Error {
@@ -36,6 +36,8 @@ async function request<T>(path: string, body?: unknown, signal?: AbortSignal): P
 }
 
 const mission = (id: string) => '/missions/' + encodeURIComponent(id);
+const drone = (id: string) => '/drones/' + encodeURIComponent(id);
+const socket = (path: string) => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws' + path);
 export const api = {
   plugins(task?: string, mode?: Frame['mode'], signal?: AbortSignal) {
     const params = new URLSearchParams();
@@ -53,7 +55,21 @@ export const api = {
     if (!response.ok) throw new ApiError('暂时无法读取机载相机画面。');
     return response.blob();
   },
-  connect: (body: ConnectRequest) => request<Drone[]>('/drones/connect', body),
+  fleet: () => request<FleetEntry[]>('/fleet'),
+  discoverFleet: (timeoutSec?: number) =>
+    request<DiscoveredDrone[]>('/fleet/discover', { timeout_sec: timeoutSec }),
+  connect: (body: ConnectRequest) => request<FleetEntry[]>('/fleet/connect', { ...body, activate: false, auth_status: 'PENDING' }),
+  connectAndActivate: (drones: NonNullable<ConnectRequest['drones']>) =>
+    request<FleetEntry[]>('/fleet/connect', { drones, auto_authenticate: true, auto_activate: true }),
+  authenticate: (drone_ids: string[], action: 'approve' | 'reject' | 'revoke', credential?: string, note?: string) =>
+    request<FleetEntry[]>('/fleet/authenticate', { drone_ids, action, method: credential ? 'token' : 'auto_handshake', credential, note }),
+  activateFleet: (drone_ids: string[], activated: boolean) => request<FleetEntry[]>('/fleet/activate', { drone_ids, activated }),
+  disconnectFleet: (drone_ids: string[]) => request<FleetEntry[]>('/fleet/disconnect', { drone_ids }),
+  command: (id: string, skill_name: string, params: Config) => request<SingleCommand>(drone(id) + '/commands', { skill_name, params }),
+  commands: (id: string) => request<{ active: SingleCommand | null; commands: SingleCommand[] }>(drone(id) + '/commands'),
+  cancelCommand: (id: string) => request<{ cancelled: boolean }>(drone(id) + '/commands/cancel', {}),
+  emergency: (id: string, mode: 'HOVER' | 'RTL') => request<{ accepted: boolean }>(drone(id) + '/emergency_stop', { mode }),
+  controlSocket: (id: string) => socket(drone(id) + '/control'),
   recoverDrone: (id: string, action: RecoveryAction) =>
     request<{ drone_id: string; action: RecoveryAction }>('/drones/' + encodeURIComponent(id) + '/recover', { action }),
   maps: () => request<ExternalMap[]>('/maps'),
@@ -68,6 +84,6 @@ export const api = {
   stop: (id: string, mode: 'HOVER' | 'RTL') => request<{ run_id: string }>(mission(id) + '/stop', { mode }),
   inject: (id: string, event_type: 'TARGET_DETECTED' | 'NEW_TASK_ITEM', payload: Config) =>
     request<{ published: boolean }>(mission(id) + '/inject_event', { event_type, trigger_replan: true, payload }),
-  subscribe: (id: string) => new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws' + mission(id)),
+  subscribe: (id: string) => socket(mission(id)),
 };
 export const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败。';

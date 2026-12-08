@@ -18,6 +18,7 @@ class WorldStore:
         self._clock = clock
         self._heartbeat_timeout = heartbeat_timeout
         self._lock = asyncio.Lock()
+        self._excluded_drones: set[str] = set()
         self._started_at = clock.now()
         self._kb = initial.model_copy(deep=True) if initial is not None else WorldKB(
             timestamp=self._started_at, elapsed_sec=0.0
@@ -63,6 +64,8 @@ class WorldStore:
         if not math.isfinite(heartbeat):
             raise ValueError("遥测心跳须为有限逻辑时间")
         async with self._lock:
+            if state.drone_id in self._excluded_drones:
+                return
             previous = self._kb.drones.get(state.drone_id)
             if previous is not None and (
                 heartbeat < previous.last_heartbeat_ts
@@ -83,7 +86,16 @@ class WorldStore:
     async def remove_drones(self, drone_ids: Iterable[str]) -> None:
         async with self._lock:
             for drone_id in drone_ids:
+                # 解绑前已经排队的旧遥测也不能把已移除的无人机写回。
+                self._excluded_drones.add(drone_id)
                 self._kb.drones.pop(drone_id, None)
+
+    async def admit_drone(self, state: DroneState) -> None:
+        async with self._lock:
+            self._excluded_drones.discard(state.drone_id)
+            self._kb.drones[state.drone_id] = state.model_copy(
+                deep=True, update={"active_node_id": None, "active_cmd_id": None, "manual_standby": False},
+            )
 
     async def set_command(self, drone_id: str, node_id: str | None, cmd_id: str | None) -> None:
         async with self._lock:

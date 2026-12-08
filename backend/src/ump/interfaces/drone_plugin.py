@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ump.core.models import DroneState, FrameConfig
 
@@ -11,8 +11,37 @@ PayloadCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 L0_REQUIRED_SKILLS = ("TAKEOFF", "GOTO", "HOVER", "RTL", "LAND")
 
 
+class DiscoveredDrone(BaseModel):
+    plugin_id: str
+    plugin_name: str = ""
+    suggested_drone_id: str
+    endpoint: str
+    config: dict[str, Any]
+    summary: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 class DronePlugin(ABC):
     drone_id: str
+    supports_single_commands = False
+    supports_manual_control = False
+    # 在适配器内规划返航等航段时，需要拿到当前场地围栏与限高。
+    uses_task_flight_limits = False
+
+    @classmethod
+    async def discover(cls, *, timeout_sec: float = 2.5) -> list[DiscoveredDrone]:
+        """发现可接入端点。未提供发现功能的适配器返回空列表。"""
+        return []
+
+    def manual_control_block_reason(self) -> str | None:
+        """返回当前无法接受非零杆量的原因，供平台在取消在途指令前检查。"""
+        return None
+
+    async def set_manual_control(
+        self, forward_mps: float, right_mps: float, up_mps: float, yaw_rate_rps: float,
+    ) -> bool:
+        """发送机体水平系期望速度。未开放遥控的适配器返回 False。"""
+        return False
 
     @abstractmethod
     def get_config_model(self) -> type[BaseModel]: ...

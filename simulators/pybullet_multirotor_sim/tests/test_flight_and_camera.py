@@ -16,7 +16,35 @@ from pybullet_sim.flight import CONTROL_HZ, PHYSICS_HZ, Fleet
 from pybullet_sim.gui import GuiControls
 from pybullet_sim.scene import load_scene
 from pybullet_sim.service import Simulation, create_app
-from pybullet_sim.wire import DroneConfiguration, FleetDroneConfiguration
+from pybullet_sim.wire import DroneConfiguration, FleetDroneConfiguration, ManualControl
+
+
+def test_manual_control_preempts_and_holds_on_timeout() -> None:
+    fleet = Fleet(load_scene(None), ["uav_1"])
+    drone = fleet.drones["uav_1"]
+    try:
+        start = drone.position
+        for _ in range(CONTROL_HZ):
+            fleet.set_manual_control(drone.drone_id, ManualControl(forward_mps=1, yaw_rate_rps=1))
+            fleet.step()
+        assert drone.position == pytest.approx(start, abs=0.001) and drone.yaw == pytest.approx(0, abs=0.001)
+
+        fleet.execute(drone.drone_id, "takeoff", "TAKEOFF", {"altitude": 2})
+        for i in range(2 * CONTROL_HZ):
+            if i % 4 == 0:
+                fleet.set_manual_control(drone.drone_id, ManualControl(up_mps=0.7, forward_mps=0.5, yaw_rate_rps=0.4))
+            fleet.step()
+        assert fleet.query(drone.drone_id, "takeoff")["status"] == "PREEMPTED"
+        assert drone.position[0] > start[0] and drone.position[2] > 0.1 and drone.yaw < 0
+
+        for _ in range(2 * CONTROL_HZ):
+            fleet.step()
+        assert drone.manual is None and drone.state()["status"] == "HOVERING"
+
+        fleet.emergency_stop(drone.drone_id, "HOVER", pending_cmd_ids=["manual_late"])
+        assert fleet.execute(drone.drone_id, "manual_late", "TAKEOFF", {"altitude": 3})["status"] == "PREEMPTED"
+    finally:
+        fleet.close()
 
 
 def test_fleet_steps_when_contact_query_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:

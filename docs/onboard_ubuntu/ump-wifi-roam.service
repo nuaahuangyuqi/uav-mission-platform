@@ -1,0 +1,14 @@
+[Unit]
+Description=UMP onboard Wi-Fi priority roaming
+Requires=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/ump/wifi-roam.env
+ExecStart=/opt/ump-onboard/wifi_roam_priority.sh
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

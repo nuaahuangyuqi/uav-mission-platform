@@ -34,8 +34,40 @@
 | M22 | 系统总配置与分阶段超时 | `DONE` | 2026-11-30 | 15 项通过，启动预览显示后端配置路径 |
 | PyBullet 相机异常退出修复 | 可见外环自交与单帧异常隔离 | `DONE` | 2026-11-30 | 19 项回归通过，1,667 个归档机位重算通过，六机 GUI 复跑越过原退出点 |
 | 在线重规划冲突修复 | 区分执行图状态与微步进度 | `DONE` | 2026-11-30 | 30 项调度、API 与异构规划用例通过 |
+| M24 | PX4 原生 MAVLink 直连适配器 | `DONE` | 2026-12-07 | UDP 飞控桩通过 8 项门禁和 3 项飞控专项，既有回归 12 项通过，外部 SITL 待联调 |
+| M25_FIX1 | PX4 拒因、位置设定点、地面高度与显示锚定 | `IN_PROGRESS` | — | 四项修复已实现，进程内 MAVLink 专项 4 项通过。指定验收的本地端口绑定受限，待网络回归 |
+| M26 | OS 主控台、集群认证、遥测隔离与单机控制 | `IN_PROGRESS` | — | PX4 双摇杆已接入，进程内 MAVLink 桩和前端构建通过。待 5× 跨进程回归、外部 SITL 与真机验收 |
+| M27 | PX4 SSH 串口直连、局域网发现与 Ubuntu 机载部署 | `DONE` | 2026-12-08 | 本地飞控桩跑通 SSH 密码接入、TCP/UDP 发现，前端构建通过，真机台架待联调 |
+| M28 | Tello 单机 Wi-Fi、室内光流和图传 | `DONE` | 2026-12-08 | 本地 UDP 飞控桩跑通发现、激活、L0、摇杆与图传管道，真机待首飞 |
 
 ## 2. 本阶段交付清单与架构落点
+
+- M28 的 `plugins/drones/tello_adapter/config.py` 和清单注册室内适配器并提供 RJSF 配置 Schema。`tello_io.py` 管理 UDP 回执与状态帧。`plugin.py` 将状态帧积分为本地 ENU，映射到场地坐标并通过既有遥测绑定写入 WorldStore，同时将 L0 和摇杆转换为飞控指令。`video.py` 单独接收 UDP 图传、管理 ffmpeg 管道并缓存最近一帧 JPEG。
+- 适配器通过 `DronePlugin.uses_task_flight_limits` 请求完整场地配置，用于校验原生起飞高度和自主直线返航。平台传递场景时兼容原有适配器的坐标变换契约。已激活且遥测在线的单机可在故障时请求急停重试。
+- Tello 的地址、端口、图传及其他参数由配置模型提供默认值。`FleetManagementView.tsx` 按 Schema 的 `x-ump-advanced-config` 折叠手动配置。展开后显示实际默认值，手动接入若留空机号则采用 Schema 默认机号。
+- `FleetManagementView.tsx` 与 `api/client.ts` 为发现结果提供通用的单行和批量接入激活。单机接入后直接打开单机控制，批量接入后进入激活状态页。 `virtualRc.ts` 与 `VirtualRcPad.tsx` 独立设置并保存水平、垂直、偏航速度上限，滑块和 1/2/3 预设即时更新现有摇杆会话。
+- 桌面文件 `滨河科创园.geojson` 是虚构的 WGS84 地图样例，包含围栏、建筑、禁飞区、水系、道路和地标，共 63 个要素。
+
+- M27 的 `config.py` 解析 SSH 地址，`ssh_serial_remote.py` 在 Ubuntu 上用标准库选串口、设波特率并转发原始字节。`ssh_tunnel.py` 管理本机 OpenSSH 进程和 stderr。`mavlink_io.py` 把 SSH、TCP、UDP 及本地串口字节交给同一 MAVLink 解析器。
+- PX4 的 SSH 登录密码是适配器 Schema 的只写字段。RJSF 渲染密码框，机群表单提交后清空只写字段。平台使用完整配置连接，再将 Schema 中排除序列化的字段从机群档案移除。
+- `drone_plugin.py` 定义 `DiscoveredDrone` 与可选 `discover()`。`plugins_api.py` 从注册表并发查询适配器，再补齐显示名和 ID。PX4 的 `discovery.py` 负责 MAVLink 心跳探测。`FleetManagementView.tsx` 允许修改机号和挑选结果，向已有接入入口透传配置，接着走待认证与激活。
+- `docs/onboard_ubuntu/` 提供 NetworkManager 顺序轮询、Python 串口转发、两个 systemd 单元及中文台架手册。飞控心跳走 UDP 广播，遥测与控制走 TCP 或 SSH。
+
+- `px4_mavlink_adapter` 向现有单机页面声明单步与速度控制能力。`plugin.py` 仲裁指令、摇杆与飞手接管，`mavlink_io.py` 将机体水平速度与转向转换为 PX4 本地 NED MAVLink 设定点，`telemetry.py` 记录航向新鲜度。平台通过 `DronePlugin` 查询可用条件，先校验围栏及控制权，再取消可抢占的单步指令。
+- 单机操控舱在航点表单上方常显双圆形摇杆。未选机、当前适配器无遥控能力或遥测不可用时显示原因和禁用态。键位、指针与杆位模式在 `frontend/src/state/virtualRc.ts` 合成为速度控制帧。
+- 集群管理表格通过 `FleetManagementView.tsx` 的列组和 `console.css` 的固定布局锁定各页签列宽。长端点和状态文字在各自单元格换行，窄屏仅表格区域横向滚动。
+- M26_FIX1 顶栏由 `OsHeader.tsx` 提供，`HomePortal.tsx` 为默认视图，`FleetManagementView.tsx` 承接接入、认证、激活流程。任务视图保留标绘、任务编排、运行监控、动态调度与回放。`App.tsx` 保有 `useRun()`，模块切换无需重建任务 WebSocket。
+- `SingleControlView.tsx` 提供结构化航点、仿真单步指令、机位到目标的地图引导线、跟随与相机预览。`VirtualRcPad.tsx` 提供两种杆位布局、限速、多键输入和指针摇杆。Cesium 与 Canvas 复用 `MapSurface` 和共享的 `sceneShapes()`。
+- M26 的 `core/storage.py` 兼容迁移 SQLite 机群表，`core/fleet.py` 管理登记、认证、激活和断开。平台保留连接适配器，只有激活的适配器进入 `Platform.drones` 并向 `WorldStore` 写遥测。旧任务 WS 以当前激活机群过滤历史 WorldStore 中的实时快照。
+- `core/manual_control.py` 管理逐步指令及最近 50 条记录、遥控会话和归零。全局任务与单机控制共用平台锁检查控制权。`validator.py` 复用活动场地的高度、围栏和禁飞区；`plugins_api.py` 和 `ws_stream.py` 暴露入口。
+- `SimDroneAdapter` 经 HTTP 向两个独立仿真器转发摇杆帧。运动学仿真步进速度，PyBullet 更新位置和偏航参考并由 DSLPID 跟随。两端支持地面锁定、摇杆归中及断流看门狗。
+- 控制台「集群管理」保留动态适配器表单，增加批量认证、激活和断开。激活机型按所宣告的能力显示单机控制、指令记录和急停。
+
+- M25_FIX1 的 `telemetry.py` 接收按命令索引的 ACK、按消息编号拼接的飞控告警，并维护地面零偏。`mavlink_io.py` 在纯位置设定点中屏蔽三轴速度。`coords.py` 双向换算校准后的 AGL，`plugin.py` 将拒因写入指令失败回执，仅对地面上锁时发布的位姿使用锚点。M24 测试文件新增四个回归用例。
+
+- M24 在 `plugins/drones/px4_mavlink_adapter/` 中新增模式 B 适配器。`plugin.yaml` 和 `config.py` 提供动态发现与中文配置表单，`mavlink_io.py` 负责非阻塞 TCP、UDP、POSIX 串口与 MAVLink v2 编解码，`telemetry.py` 归集飞控消息，`coords.py` 完成 NED、本地 ENU 和任务 ENU 之间的双向转换，`plugin.py` 编排飞行指令、发布遥测并维护终态缓存。
+- MAVLink → 飞控状态 → 任务 ENU → `DroneState` → `WorldStore.update_telemetry`。下发时，任务 ENU 航点经反向投影转成本地 NED 设定点。`backend/tests/test_m24_px4_mavlink_adapter.py` 通过标准 UDP MAVLink 报文验证这条链路。
+- `backend/pyproject.toml` 将 `pymavlink` 列为主依赖，插件注册时需要导入协议模块，依赖随平台安装可直接扫描清单。指定的 `ump` 环境已具备该依赖。
 
 - [PlanGraph 与 GraphPatch 对比图](images/03_plan_graph_and_replan_patch.png)展示双机合法依赖、同机无序分叉，以及巡检插队、刹停确认和第 7 步续扫。
 
@@ -160,6 +192,23 @@
 任务输入经 `Validator` 预检后交给 `PlannerPlugin`，初始图或补丁候选图通过输出校验后由调度器推进。遥测进入 `WorldStore`，监控插件和微步执行通过 `KBDelta` 回写，`EventBus` 将事件分发给记录器和调度器，触发事件再进入重规划队列。
 
 ## 3. 关键契约与运行入口快照
+
+- M28 从仓库根目录运行 `./scripts/launch.py -c launch.tello.yaml`。后端 8000、前端 5173，使用 `realtime` 和 `experiments/tello_platform_state.db`。Tello 默认 `192.168.10.1`，SDK 控制 UDP 8889，本地状态 8890、图传 11111。 `UMP_TELLO_DISCOVER_HOST` 只覆盖扫描目标。
+- `TelloDroneAdapter.bind_telemetry(*, clock, world_store)` 复用平台绑定。 `state_in_frame(frame)` 和 `update_frame(frame)` 对原始积分位姿及起飞点做刚体变换。 `fetch_camera_frame("rgb")` 返回 JPEG 字节和 `image/jpeg`。发现结果沿用 `DiscoveredDrone`，`POST /api/fleet/connect` 同时传 `auto_authenticate=true` 和 `auto_activate=true` 即可接入激活。
+- M27 新接口 `DronePlugin.discover(*, timeout_sec: float = 2.5) -> list[DiscoveredDrone]` 默认返回空列表。`POST /api/fleet/discover` 的请求体可省略，支持 `timeout_sec`（0.5–10 秒）和 `plugin_ids`。发现结果的 `plugin_id`、`config` 连同用户填写的 `drone_id` 可直接送入 `POST /api/fleet/connect`。
+- PX4 地址支持 `ssh://user@host` 和 `ssh://user@host:22/dev/ttyACM0?baud=921600`。真机沿用 `UMP_CLOCK_MODE=realtime`、后端 8000 和前端 5173。Ubuntu 转发入口为 `python3 /opt/ump-onboard/px4_mavlink_onboard.py --device auto --baud 921600`，默认 TCP 5760、UDP 广播 14550。Wi-Fi 单次检查用 `/opt/ump-onboard/wifi_roam_priority.sh --once`，环境选项为 `WIFI_IFACE`、`CHECK_INTERVAL_SEC` 与 `PREEMPT_HIGHER_PRIORITY`。安装命令见 `docs/onboard_ubuntu/README.md`。
+- SSH 密码用现有接入 API 的 `config.ssh_password` 可选字符串传入。留空使用公钥。SSH 登录和机群认证各沿用自己的入口。
+
+- M26_FIX1 的 `FleetDroneEntry` 补充 `authenticated_at` 与 `single_command_supported`。认证时间来自平台逻辑时钟。仿真和 PX4 适配器分别通过 `supports_single_commands` 与 `supports_manual_control` 声明能力。`manual_control_block_reason() -> str | None` 提供非零杆量的即时接管条件，`set_manual_control(forward_mps, right_mps, up_mps, yaw_rate_rps) -> bool` 保持原签名。批量接入复用模板配置或按适配器 Schema 对选定数值字段逐机递增。
+- M26 使用既有启动命令和端口，后端默认 8000，前端默认 5173，运动学仿真默认 9200。新入口 `GET /api/fleet` 和 `POST /api/fleet/{connect,authenticate,activate,disconnect}` 返回 `list[FleetDroneEntry]`。接入支持 `drones` 或 `drone_ids` 加模板 `config`。认证动作支持 `approve`、`reject` 和 `revoke`。非空 `UMP_FLEET_AUTH_SECRET` 使用密钥核验，否则检查适配器在线及原语能力。
+- `POST /api/drones/{id}/commands` 返回 202 和 `SingleCommandRecord`，GET 同一路径得到 `{active, commands}`。同前缀的 `/commands/cancel`、`/emergency_stop` 和 `/manual_control` 复用现有 API 模块。遥控 WS 为 `/ws/drones/{id}/control`，接收 `{type:"rc", ...}`／`{type:"ping"}`，每 80 ms 尝试推送 `{type:"snapshot", timestamp, telemetry, command}`。
+- `DronePlugin.set_manual_control(forward_mps, right_mps, up_mps, yaw_rate_rps) -> bool` 提供可选实现。`supports_manual_control` 由适配器声明，当前由仿真适配器提供。执行端入口为 `POST /drones/{id}/manual_control`。
+
+- M25_FIX1 沿用 M24 的调用签名和启动配置。模式切换、解锁收到本次命令的新拒绝 ACK 时返回 `status="FAILED"`，`error` 包含操作、MAV_RESULT 名称及最近 2 秒内可用的 PX4 告警文本。调度器把 `error` 传给节点失败原因，任务因此失败时，控制台沿用已有的 `failure_reason` 红色告警。
+
+- M24 入口为 `px4_mavlink_adapter` / `Px4MavlinkAdapter(*, clock=None, world_store=None)`。`bind_telemetry(*, clock=None, world_store=None)` 复用平台注入接口，`connect(config, frame)` 等待首份可用遥测，`state_in_frame(frame) -> DroneState | None` 提供预检快照，`await update_frame(frame) -> DroneState | None` 重投影并刷新共享遥测。
+- `execute_skill(cmd_id, skill_name, params, progress_cb)` 返回 `cmd_id/status/progress/result/error`，其中 `result.pose` 是任务 ENU。`cancel_skill(cmd_id, timeout_sec=3.0) -> bool` 以 480 ms 为最长刹停确认窗口，`emergency_stop(mode="HOVER" | "RTL")` 覆盖进行中的指令。默认 `connection_url=udpout:127.0.0.1:14540`，支持 `udpin`、`tcp`、`serial`。
+- 用 `UMP_CLOCK_MODE=realtime UMP_AUTO_CONNECT_SIM=0 /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python -m uvicorn ump.main:app --host 127.0.0.1 --port 8000` 启动。现有平台的 `realtime` 对应 `MonotonicClock`，`monotonic` 会被配置校验拒绝。通过 `POST /api/drones/connect` 的 `drones[].config.connection_url` 传入地址。连接参数、SITL 与卸桨台架说明见 [PX4 插件 README](../plugins/drones/px4_mavlink_adapter/README.md)。
 
 - 时钟：`ClockProvider.now() -> float`、`time_scale() -> float`、`async sleep(logical_sec: float) -> None`。实现为 `MonotonicClock()` 与 `SimClock(scale: float = 1.0, *, extrapolate: bool = False)`。跨进程运行时传 `extrapolate=True`，M1 的手动时钟继续使用默认值。适配器收到仿真时钟帧后调用 `SimClock.update(sim_time: float, scale: float = 1.0) -> None`。
 - 坐标：`GeoTransformer(frame: FrameConfig)`。接口为 `lla_to_enu(lat: float, lon: float, altitude: float) -> PointENU`、`enu_to_lla(point: PointENU) -> tuple[float, float, float]`（纬度、经度、高度），以及 `mocap_to_enu(point: PointENU) -> PointENU`、`enu_to_mocap(point: PointENU) -> PointENU`。PROJ 的 WGS-84 高度与原点使用同一椭球高基准，如输入来自 AMSL 源，转换边界需先统一高程基准。
@@ -380,6 +429,18 @@ npm run dev
 
 ## 4. 解耦与红线合规自检
 
+- M28 静态扫描通过。① Tello 插件不导入仿真器，飞控通信走标准库 UDP。② 后端经注册表和 `DronePlugin` 获取适配器，核心无具体插件导入。③ 状态与指令边界做机体系和 ENU 转换。④ 遥测、积分、保活、看门狗和超时使用 ClockProvider，扫描未发现 `time.time()`。⑤ 向 WorldStore 发布强类型遥测，规划知识库沿用 `KBDelta`。⑥ 前端无 Tello 字符串，配置与发现走通用 Schema 和 API。Pydantic 沿用 v2，零新增 Python 第三方依赖。
+- M27 六条红线自检：① SSH、TCP 与 UDP 仅传输字节，无仿真器互相导入。② 核心/API 仅经注册表与 DronePlugin 调用，无具体插件或 pymavlink 导入。③ 坐标转换继续由适配器处理，发现结果不传坐标。④ 网络探测和串口 I/O 使用单调超时，业务时钟继续注入。⑤ 机群认证和激活沿用原 WorldStore 与 KBDelta 契约。⑥ 前端按统一发现响应渲染，手动配置用已有 Schema，插件 ID 扫描零命中。PX4 目录中 `time.time()` 和 Pydantic v1 调用扫描零命中。
+- SSH 密码接入延续上述红线。密码用 Pydantic v2 的 `SecretStr`，登录通过本机套接字供 OpenSSH 一次读取。前端扫描 PX4 插件 ID 和 `ssh_password` 字段名均零命中。
+
+- PX4 摇杆沿用注册表、四路由、`DronePlugin`、WorldStore 与 KBDelta 契约。平台继续用 ENU 和既有 RJSF Schema，NED 转换收敛在 PX4 插件内。对修改的 Python 模块静态搜索无跨层导入、`time.time()` 及 Pydantic v1 方法，摇杆断流用注入的实时时钟判断，零新增依赖。
+- M26_FIX1 保留注册表与四个路由模块，地图预览只用 ENU。静态搜索双向跨层导入、`time.time()` 和 Pydantic v1 写法均为零。RJSF 从现有 Schema 生成配置表单。仿真器与适配器继续经 HTTP/WS 交互，任务 KBDelta 契约及 M25_FIX1 在途补丁保留。
+- M26 静态搜索双向跨层导入、`time.time()` 和 Pydantic v1 写法均为零。仿真与适配器经 HTTP/WS 通信，平台通过注册表与 `DronePlugin` 交互。航点及世界遥测使用 ENU／AGL，摇杆按机体水平系转换。平台时间来自注入时钟，世界快照隔离复制，原有任务增量仍经 `KBDelta`。适配器表单复用 `config_json_schema` 与 RJSF。路由仍为 4 个模块，零新增依赖。M25_FIX1 的适配器及测试补丁保留。
+
+- M25_FIX1 扫描 5 个插件 Python 模块，仿真器导入、`time.time()` 及 Pydantic v1 调用均为零。ACK 与告警时刻取注入时钟，飞控预流沿用实际秒。NED 与高度偏差换算限于适配器，沿用注册发现、`WorldStore.update_telemetry` 与现有配置 Schema。`git status --short -- backend/src/ump frontend` 无输出。审查账本已有工作区差异，本阶段未编辑。
+
+- M24 逐项自检。① 新插件只接收 MAVLink 字节流，AST 扫描零仿真器导入。② 内核与 API 仍经清单和 `DronePlugin` 交互，`backend/src/ump/` 零改动。③ 任务接口与 `WorldStore` 全部接收 ENU，NED 和地理坐标在插件内换算。④ 心跳时间戳、逻辑超时、定时悬停沿用 `ClockProvider`，AST 扫描零 `time.time()` 和 `SimClock.update(...)`，硬件协议频率与预流使用事件循环的实际秒。⑤ 遥测仅通过 `WorldStore.update_telemetry` 更新，无 `WorldKB` 原地修改。⑥ 配置由清单注册的 Pydantic v2 Schema 提供，`frontend/` 零改动，AST 扫描零 Pydantic v1 调用。
+
 - [x] 相机异常退出修复位于独立仿真器，几何仍使用米制 ENU（红线 1、3）。接口、控制 tick、后端注册和知识库增量沿用原入口，前端继续使用动态 Schema（红线 2、4、5、6）。Pydantic v2 模型和依赖清单沿用当前版本。
 - [x] 重规划冲突修复只使用通用执行图、调度状态和 WS 流。生产文件 AST 检查无跨层、具体插件导入、直接墙钟和 Pydantic v1 导入（红线 1、2、4）。坐标、知识库增量和动态 Schema 沿用原入口（红线 3、5、6）。
 
@@ -420,6 +481,31 @@ npm run dev
 - [x] M22 对 9 个新增或变更的生产 Python 文件做 AST 检查，跨层及具体插件导入、直接墙钟与常用 Pydantic v1 调用零命中。心跳和防抖依旧通过 `ClockProvider`，几何仍在 ENU 层，知识库更新沿用 `KBDelta`，插件表单仍由 Schema 渲染。配置模型用 Pydantic v2 校验。
 
 ## 5. 实跑测试与客观验收记录
+
+- M28 实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py backend/tests/test_m26_fleet_control.py`，`8 passed, 1 warning in 5.71s`。覆盖 UDP 发现和超时、活动连接时跳过扫描、光流积分和地面锚定、场地变换、五个 L0 原语、分段航点、并发 ID 幂等、旧回执隔离、刹停确认、保活、正偏航右转、图传分片与进程回收、缺少解码器降级、API 自动认证激活和场地限高。警告来自 Starlette TestClient。
+- 前端实跑 `cd frontend && npx tsc --noEmit && npm run build`，通过，Vite 构建耗时 1.15 秒，提示主包超过 500 kB。AST 与前端字符串红线扫描通过。`./scripts/launch.py -c launch.tello.yaml --dry-run` 确认仅启动后端和前端。图传测试以本地子进程模拟解码输出，真机飞行、固件坐标响应和实际 H.264 画面待实机联调。
+- 默认接入补充回归实跑 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -q backend/tests/test_m28_tello_adapter.py::test_discover_connect_and_activate_through_api`，`1 passed in 1.03s`。核对插件 Schema 的高级设置标记、默认 ID、地址、三类端口及图传开关，并继续验证发现和激活。前端首次类型检查指出 Schema 默认值的类型未收窄，修正后重跑 `cd frontend && npx tsc --noEmit && npm run build` 通过，Vite 1.15 秒，仍有主包大小提示。
+- M27 SSH 密码补充：再次执行下列三文件 pytest 命令，得到 `26 passed, 1 skipped, 1 warning in 25.63s`。新增用例通过真实本机 askpass 辅助进程向 SSH 桩传入带空格和 Unicode 的密码，验证单次读取、无明文进程参数或环境、非 SSH 连接拒绝密码且响应脱敏、机群内存与 SQLite 配置过滤。首次用例在测试线程中访问了服务线程的 SQLite 对象，改为在服务线程读取后通过。TypeScript、Vite（1.33 秒）和 RJSF 密码输入渲染断言通过。实际 Ubuntu SSH 密码登陆待台架确认。
+
+- M27 最终运行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m27_px4_discovery_and_ssh.py backend/tests/test_m24_px4_mavlink_adapter.py backend/tests/test_m26_fleet_control.py -q`，结果 `25 passed, 1 skipped, 1 warning in 25.23s`。覆盖 SSH 地址校验、伪 SSH 子进程的遥测/起飞/航点/回收及 stderr 透传，回环 TCP 5760 和 UDP 主动/被动发现、插件单独失败、发现配置直接提交为待认证机群，以及 Bash `bash -n` 和机载 Python `py_compile`。跳过项为未配置 `PX4_MAVLINK_URL` 的外部 SITL，警告来自 Starlette TestClient。
+- `frontend/` 执行 `npx tsc --noEmit && npm run build`，TypeScript 与 Vite 构建通过，Vite 耗时 1.09 秒并提示主包大于 500 kB。`git diff --check` 与红线扫描通过。ARP 邻居在回环测试中使用固定输入，尚待 Ubuntu/PX4 真机、实际局域网广播、NetworkManager 切网和 systemd 开机联调。
+
+- 滨河科创园样例通过 `ump` 环境的 `python -` 脚本生成并从桌面文件回读。Shapely 验证了 63 个要素的几何有效性、围栏内包含关系、多边形环方向及建筑与禁飞区互不重叠。`parse_external_map()` 成功解析 1 个围栏、4 个禁飞区及 30 个有高度的障碍物。验证覆盖文件和解析器，未运行浏览器导入。
+
+- PX4 摇杆在 `ump` 环境运行 `pytest -p no:cacheprovider backend/tests/test_m24_px4_mavlink_adapter.py backend/tests/test_m26_fleet_control.py backend/tests/test_contracts.py -q -k 'px4_rc or m26_migrates or m26_fleet_isolation or test_contracts'`，结果为 8 项通过、17 项未选、8.02 秒。飞控桩验证地面门禁、四轴转换与掩码、回中和 0.6 秒断流恢复位置保持、切回航点、急停返航和飞手接管。首次测试的航向被桩收到的定点设定覆盖，改用航点指令设定测试航向后通过。`frontend/` 的 `npm run build` 通过，Vite 构建 1.17 秒。UDP 绑定被沙箱拒绝，MAVLink 使用进程内字节流。外部 SITL、真机及指定远端端点未联调。
+- 双摇杆改动在 `frontend/` 运行 `npm run build` 通过，Vite 构建耗时 1.19 秒。另用 Node 和现有前端工具链执行进程内断言，验证四键并发、松开单个键、两种杆位、方向键别名、限速和回中，并验证单机页在无机、无遥控能力及可用三种状态时都渲染双摇杆。未运行浏览器或飞行联调。
+- 2026-12-08 查看本地启动日志，确认同一后端先接收 5× 运动学仿真遥测，随后在接入 PX4 时提示改用 `realtime`。直接调用 PX4 原有心跳判据，注入 1 Hz 心跳：5× 情况在 0.7 秒、1.7 秒判离线，在新心跳到达时恢复。实时时钟在相同序列中保持在线，并在真正停止输入后判离线。本轮未采集真机链路包或重启后端。前端 `npm run build` 通过，Vite 构建耗时 1.54 秒，仍有包体积提示。
+- M26_FIX1 一次执行指定的 pytest 文件清单（另传 `--tb=short`）得到 `6 failed, 17 passed, 1 skipped, 23 errors in 5.01s`。6 个失败及 23 个初始化错误均为回环 TCP 或 UDP 绑定被拒。通过项含进程内机群隔离、保持遥控连接时启动 GOTO 并被推杆抢占、M6 规划器断言及 PyBullet 定向回归。新增 5× 独立运动学仿真测试在绑定端口时停止。
+- 在 `frontend/` 执行 `npm run build`，首次发现 Schema 字段与对话框类型导入有误，修复后 TypeScript 与 Vite 构建成功（1.14 s）。Vite 仍有 500 kB 包体积提示。浏览器端口返回连接被拒，视图切换与键鼠交互仍待浏览器验收。
+- M26 的 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m26_fleet_control.py backend/tests/test_contracts.py backend/tests/test_scheduler.py backend/tests/test_m11_engineering_hardening.py -q -k 'not http_planner'` 得 `20 passed, 1 deselected in 1.59s`。覆盖旧库迁移、认证拒绝与脱敏、双重遥测隔离、会话互斥、指令抢占、WS 断开与平台看门狗归零。
+- `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest simulators/pybullet_multirotor_sim/tests -q` 得 `27 passed in 3.57s`。运动学仿真进程内验证机身偏航约定、离地联锁、围栏、落地、执行端看门狗和 HTTP 急停抢占。实际 `SimDroneAdapter` 通过 HTTPX ASGITransport 向运动学仿真路由各发送一条上升帧和归零帧，均成功。前端 `npm run build` 通过，Vite 提示包体积大于 500 kB。
+- 历史用例 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_api_m3.py backend/tests/test_m6_map_fleet_and_task_binding.py backend/tests/test_m11_engineering_hardening.py -q` 得 `1 failed, 5 passed, 6 errors in 1.49s`。6 个环境错误来自回环端口绑定被拒。M6 插件清单断言漏列当前基线中的 `recon_confirm_delivery_planner`。独立进程、浏览器联调及 PX4 真机验收未完成。
+
+- M25_FIX1 于 2026-12-07 执行指定命令 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m24_px4_mavlink_adapter.py backend/tests/test_contracts.py backend/tests/test_drone_adapter_compliance.py -q`。结果为 `5 failed, 4 passed, 1 skipped, 18 errors in 0.89s`。4 项契约通过，15 项 PX4 本地用例与 8 项仿真适配器用例在绑定回环端口时报 `PermissionError: [Errno 1] Operation not permitted`。外部 SITL 因未配置端点跳过。
+- 补充验证用临时 pytest 夹具将双向字节流通过事件循环递送，保留适配器、飞控桩、pymavlink 编解码和 WorldStore。命令为 `PYTHONPATH=/tmp /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest -p m25_fix1_inprocess backend/tests/test_m24_px4_mavlink_adapter.py -k 'arm_denied or velocity_feedforward or ground_offset or ground_anchor' -q`，结果为 `4 passed, 12 deselected in 5.52s`。覆盖 1 秒内返回完整 51 字节拒因、线包三轴速度掩码、室内及室外的 −0.28 m 零偏与实际 3 m 爬升、停机抖动、搬动、跨 ±π 航向与起飞实时位置。修复后的真机、外部 SITL 与浏览器红色告警均未实测。
+
+- M24 执行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_m24_px4_mavlink_adapter.py -q`，最终为 `11 passed, 1 skipped in 7.05s`。涵盖全部 8 项门禁与室内 ENU/NED 航向、室外 HOME 投影及全局定位兜底、POSCTL 接管，另在相应用例中验证了定时 HOVER、LAND 和 RTL 落地上锁。刹停测试确认收到新速度遥测、在 500 ms 内返回，断流期间则返回未确认。外部 SITL 用例因未配置 `PX4_MAVLINK_URL` 跳过。
+- 执行 `/opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_contracts.py backend/tests/test_drone_adapter_compliance.py -q`，`12 passed in 10.25s`。使用同一 Python 环境将 MAVLink v2 心跳通过本地 TCP 与 57600 波特率伪终端收发，核对动态插件 Schema 和平台时钟配置，均通过。AST 扫描 5 个插件模块及 `git diff --check` 通过。现场数传、真实飞行和实机刹停耗时待测。
 
 - 05:10 归档 `63cfa3a87a0e481a9aa8e7b54daa999b` 中，第一处目标的投放已由 `carrier_2` 确认成功。第二处目标事件 `a56dd595c1c2404c8a27c2d02bebfbb1` 的补丁涉及 `scout_3` 和 `carrier_1`，三次分别从版本 93、95、96 求解，提交时图为 95、96、97。第一次冲突时 `carrier_2` 完成节点并开始返航，第二次冲突仅是无关的 `scout_1` 完成微步，第三次冲突是 `scout_3` 完成微步。补丁均未提交，现场只读查询确认 `carrier_1` 地面待命。现场任务仍用原后端运行，修复验收使用隔离测试。
 - `UMP_DB_PATH=:memory: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/pytest backend/tests/test_scheduler.py backend/tests/test_kernel_hardening.py backend/tests/test_api_m3.py backend/tests/test_m22_system_config.py -q` 得 `25 passed, 1 warning in 4.22s`。覆盖无关微步并发提交、相关微步刷新断点、节点终态变化重算、两次重试耗尽后发布拒绝和保留原图。警告为既有 Starlette TestClient 依赖弃用提示。相同环境运行 `pytest backend/tests/test_m17_recon_confirm_delivery.py -q` 得 `5 passed in 5.82s`，覆盖异构计划、跨机依赖和任务移交。未重新发射整场 GUI 任务。
@@ -570,6 +656,29 @@ npm run dev
 - 回放档案在 `frontend/` 实跑 `npx tsc --noEmit`、`npm run build`、`node scripts/check-timeline.mjs` 均退出 0。Vite 构建耗时 1.63 秒，主 JS 614.54 kB，保留既有 500 kB 体积提示。脚本验证 JSON 往返、三个共享池去重与引用还原、覆盖格换池、轨迹裁剪偏移、201 条事件与场地元数据保留、离线末帧钳位、错误版本、空帧、越界索引和损坏的障碍物坐标。浏览器交互与仿真联调未纳入本轮验收。
 
 ## 6. 实现决策说明与下一阶段衔接提示
+
+- M28 连接时用首帧偏航校准起飞航向，位置积分留在执行端本地系，切换场地只替换映射。锚点和巡航速度在适配器配置表单调整。Tello 的 `stop` 需等待新鲜低速遥测才能确认，回执超时或取消时换 UDP 源端口隔离迟到回执。航段同时受 SDK 5 米单轴限制和单段运动时长约束。光流会累积漂移，返航沿经围栏校验的直线返回后降落。首次实机检查见 `plugins/drones/tello_adapter/README.md`。
+- Tello 与官方 `Tello3.py` 示例使用相同的 Wi-Fi UDP SDK 握手。切换到本版后重启后端以读取新的 Schema。日常接入可直接扫描并激活，仅在调整设备参数时打开高级设置。 [官方 Tello SDK 2.0 中文说明](https://dl-cdn.ryzerobotics.com/downloads/Tello/Tello_SDK_2.0_%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.pdf#page=2)
+- 滨河科创园的围栏与建筑采用单外环 `Polygon`。禁飞区在 `properties.frame.no_fly_zones` 定义，同时提供 `MultiPolygon` 供 GIS 显示。UMP 解析器只从要素中读取 `Polygon`，因此带岛屿挖孔的河道、湿地、道路及地标保留为 GIS 图层。
+
+- M27 按飞控地址与系统编号聚合同机发现结果，优先 TCP，其次主动 UDP，最后固定 UDP 监听。被动心跳可以触发源地址的 TCP 验证，避免机载广播被误当作双向连接。前端默认扫描 1 秒，API 默认 2.5 秒，单台 TCP 探测最多 0.4 秒。扫描全程不持平台锁。
+- SSH 优先选择有 CRC 校验通过的 MAVLink v2 心跳的串口，找不到时回退首个可打开的设备。串口和波特率探测顺序在 `ssh_serial_remote.py`，登录超时与端口在 SSH 地址或 PX4 Schema 调整。显式断开会关闭 stdin、终止并回收 SSH 子进程。
+- `ssh_tunnel.py` 中的 `ssh_askpass_env()` 只在连接期间创建本机临时套接字。密码只供首个请求读取，进程的参数和环境只传辅助程序与套接字路径。机群档案保留地址，后端重启后用密码重连时需重新填写。
+- Ubuntu 转发服务按客户端拼接完整 MAVLink 帧后写串口，避免半帧交错。UDP 广播只发飞控心跳。用 `systemctl edit ump-px4-mavlink` 可配置固定串口和广播地址。切到 SSH 直连前停机载转发，确保单一串口占用。
+
+- 双摇杆左侧固定 WASD，右侧固定 IJKL，方向键为右杆别名。Mode 1 / 2 仅调整各杆对应的升降和前后轴。切换目标机或失去遥控许可时释放本机遥控。PX4 与仿真器复用同一页面和键位。
+- PX4 与倍速仿真共用后端时，默认 3 个逻辑秒的心跳阈值在 5× 下相当于约 0.6 个真实秒。`SimClock` 断开仿真源后仍按上次倍率外推。真机联调可在 `launch.yaml` 将 `backend.clock_mode` 设为 `realtime` 再启动后端，实时心跳仍保留原有超时保护。
+- M26_FIX1 的零杆帧维持连接。收到新单步指令时，执行端先退出当前速度控制，浏览器仍可通过同一个会话用非零帧抢占航点。Space 回中并请求取消当前仿真单步。切换模块、失焦、页面隐藏和关闭遥控均触发零帧与会话清理。
+- PX4 摇杆要求实时时钟、已解锁并离地、新鲜本地位置及航向、由 UMP 持有 Offboard。摇杆复用既有设定点循环，零杆或 0.6 秒断流后锁定最新本地位姿。失去遥测或飞控退出 Offboard 时停发；飞手接管后沿用 M24 的人工接管锁存。M26 继续标记 `IN_PROGRESS`，等待外部飞行验证。
+- M26 新入口默认先进入待认证和未激活状态。旧 SQLite 机群记录迁移后同样待认证。历史 `Platform.connect_drones` 与 `POST /api/drones/connect` 省略激活选项时，在未配置认证密钥的环境继续自动握手并激活。配置密钥后通过集群接口提交认证，再单独激活。
+- 仿真虚拟遥控看门狗使用 0.6 逻辑秒，前端连接打开后约 18 Hz 发送并在失焦、切页或释放时归零。紧急停止以运动执行端回执为准，在途启动指令凭 `cmd_id` 保留 `PREEMPTED` 终态。
+
+- M25_FIX1 在收到地面上锁状态与新鲜本地位置后校准。地面显示高度固定为零，校准后任务高度使用 `raw_local_z - ground_z_offset`，下发目标与判稳同用飞控本地高度。若在空中首次接入且无地面样本，沿用已有坐标投影。显示锚点按 0.25 m 与 0.05 rad 两个阈值判断，解锁或离地即清除。Offboard 预流及起飞目标均读取实时位姿。
+- 成功 ACK 仍需心跳确认，缺少 ACK 时保留原超时。新增用例从已在 Offboard 的地面桩开始测量解锁拒绝，实际由其他模式起飞时仍执行原有预流。用户报告的 17 步搜索与 RTL、急停实飞记录属于修复前基线。
+
+- M24 的终态缓存保留最近 200 条记录，同一 `cmd_id` 的并发调用共用终态。模式、解锁和到达以遥测为准，旧 `COMMAND_ACK` 无法完成新指令。遥控器切人工模式后停发设定点及模式命令，接管状态锁存至落地上锁。
+- `config.py` 调整 `offboard_hz`、速度和指令超时。室外原点优先使用手填值，其次使用 `GPS_GLOBAL_ORIGIN`、从 `HOME_POSITION` 换算的原点，最后回退到解锁前的首帧全局定位。飞行期间保留已确定的原点。只有全局定位时可上报室外位置，Offboard 动作还需要新鲜的本地位置和航向。
+- `plugin.py` 的刹停检测用新位置速度帧和飞控模式来确认，超出窗口返回 `False`。SITL 或实机联调时可按真实遥测频率检查刹停确认耗时和 PX4 本身的 Offboard 丢链配置。
 
 - 重规划仍按原规则严格验证图版本，丢弃过期补丁且最多重算两次。微步进度以调度器在求解前保存的 `completed_steps` 比对补丁触及的飞机和共享任务项。无关运行节点推进微步时，提交从最新执行图生成候选图，保留该节点进度。WS 使用独立的微步序号推送原有进度字段。
 - 相机外环参数在 `camera_visibility.py` 的 `FOOTPRINT_RAYS`。条带由相邻射线上两段可见区间的四个端点取凸包，剔除零面积结果，合并后再与真实可见区域求交，避免端点舍入误差制造自交和跨墙填充。单帧错误日志含 `eye`、`forward` 供复放。慢帧排查分别量取 Bullet 渲染与外环计算，当前变更聚焦相机几何造成的进程退出。

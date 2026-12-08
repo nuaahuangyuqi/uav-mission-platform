@@ -1,0 +1,7 @@
+id: "px4_mavlink_adapter"
+name: "PX4 原生 MAVLink 适配器"
+version: "1.0.0"
+category: "drone"
+entry_point: "plugin:Px4MavlinkAdapter"
+runtime: "in_process"
+supported_modes: ["indoor", "outdoor"]

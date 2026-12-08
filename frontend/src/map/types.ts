@@ -19,6 +19,8 @@ export type MapSceneSnapshot = {
   layers: Layers; selection: EntitySelection; theme: 'dark' | 'light'; tool: DrawTool;
   followDroneId: string | null;
   selectedRoute?: PointENU[];
+  gridStep?: 2 | 10;
+  controlTarget?: { point: PointENU; from: PointENU };
   draft: PointENU[]; contextPoint: PointENU | null;
 };
 export interface MapEngineCallbacks {

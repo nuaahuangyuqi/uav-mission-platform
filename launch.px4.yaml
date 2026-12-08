@@ -1,0 +1,39 @@
+# UMP PX4 真机 / 远程 SITL 实时控制台启动配置
+# 推荐通过 ./scripts/px4_ops.sh up 启动，也可直接运行：
+#   ./scripts/launch.py -c launch.px4.yaml
+
+run_mode: foreground
+kill_occupied_ports: true
+python_bin: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python
+
+services:
+  simulator: stop    # 关闭本地虚拟仿真器（使用远程 PX4 SITL 或真机）
+  backend: start
+  frontend: start
+
+# 仅用于满足 launch.py 配置结构，因 services.simulator=stop 不会启动
+simulator:
+  type: simple
+  host: 127.0.0.1
+  port: 9200
+  simple:
+    time_scale: 1.0
+    drones: [uav_1]
+
+backend:
+  config_file: ump.yaml
+  host: 127.0.0.1
+  port: 8000
+  startup_timeout_sec: 15
+  clock_mode: realtime         # 真机与 1x PX4 SITL 必须使用实时单调时钟
+  auto_connect_sim: false      # 禁止自动连接本地虚拟仿真器
+  sync_sim_drones: false
+  reload: false
+  db_path: null
+  maps_dir: null
+  env: {}
+
+frontend:
+  host: 127.0.0.1
+  port: 5173
+  startup_timeout_sec: 15

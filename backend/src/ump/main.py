@@ -3,6 +3,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,7 +17,9 @@ from ump.api import events_api, missions_api, plugins_api, ws_stream
 from ump.core.clock import ClockProvider, MonotonicClock, SimClock
 from ump.core.config import load_system_config
 from ump.core.event_bus import EventBus
+from ump.core.fleet import Fleet, FleetConflict
 from ump.core.logging_setup import configure_logging
+from ump.core.manual_control import ManualControl
 from ump.core.models import ExternalMap, FleetTransform, FrameConfig, WorldKB, parse_external_map
 from ump.core.recorder import ExperimentRecorder
 from ump.core.registry import PluginRegistry
@@ -60,13 +63,16 @@ class Platform:
         self.active_map_id: str | None = None
         db_path = settings.db_path if settings.db_path is not None else self.experiments_dir / "platform_state.db"
         self.storage = PlatformStorage(db_path)
+        self.connections = self.storage.load_connections()
+        self.fleet = Fleet(self)
+        self.manual = ManualControl(self)
         for external_map, active, transform in self.storage.load_maps():
             self.maps[external_map.map_id] = external_map
             if active:
                 self.frame = self._map_frame(external_map, transform)
                 self.active_map_id = external_map.map_id
         self._load_maps()
-        self._connected_frame = self._adapter_frame(self.frame)
+        self._connected_frame = self.frame
         self.lock = asyncio.Lock()
         for entry in self.registry.by_category("skill"):
             bind_clock = getattr(entry.plugin, "bind_clock", None)
@@ -89,7 +95,7 @@ class Platform:
                 await self.bus.publish(event)
 
     async def on_payload_packet(self, drone_id: str, packet: dict[str, Any]) -> None:
-        if self.active_run_id is None:
+        if self.active_run_id is None or drone_id not in self.drones:
             return
         run = self.runs[self.active_run_id]
         if not run.task.done() and drone_id in run.mission.assigned_drone_ids:
@@ -99,6 +105,7 @@ class Platform:
         self, drone_ids: list[str] | None = None, *,
         plugin_id: str | None = None, frame: FrameConfig | None = None,
         drones: list[plugins_api.DroneConnectSpec] | None = None, replace: bool = False,
+        config: dict[str, Any] | None = None, auto_authenticate: bool = False, auto_activate: bool | None = None,
     ) -> None:
         if drones is not None and drone_ids is not None:
             raise ValueError("drones 与 drone_ids 只能选一个")
@@ -116,18 +123,30 @@ class Platform:
         for spec in drones:
             previous = self.connections.get(spec.drone_id)
             selected = spec.plugin_id or plugin_id or (previous.plugin_id if previous else default_plugin)
-            config = dict(previous.config) if previous is not None and previous.plugin_id == selected else {}
-            config.update(spec.config)
-            config["drone_id"] = spec.drone_id
+            options = dict(previous.config) if previous is not None and previous.plugin_id == selected else {}
+            options.update(config or {})
+            options.update(spec.config)
+            options["drone_id"] = spec.drone_id
             entry = self.registry.get(selected)
             if not isinstance(entry.plugin, DronePlugin):
                 raise ValueError(f"{selected} 不是无人机插件")
             if "base_url" in entry.plugin.get_config_model().model_fields:
-                config.setdefault("base_url", default_url)
-            requested[spec.drone_id] = DroneConnection(selected, config)
+                options.setdefault("base_url", default_url)
+            requested[spec.drone_id] = DroneConnection(selected, options)
         connections = requested if replace else self.connections | requested
         frame_changed = frame is not None and frame != self.frame
-        await self._replace_connections(connections, frame or self.frame, self.world, force=set(requested))
+        if self.running or (frame_changed and self.manual.busy):
+            raise FleetConflict("任务或单机控制运行中，暂不可修改机群或坐标系")
+        self.fleet.require_stationary(set(requested) | (self.connections.keys() - connections.keys()))
+        legacy = auto_activate is None and self.fleet.secret is None
+        authenticate = legacy or auto_authenticate or auto_activate is True
+        activate = legacy or auto_activate is True
+        if authenticate and self.fleet.secret is not None:
+            raise FleetConflict("启用密钥认证时，请通过集群认证接口完成核验")
+        await self._replace_connections(
+            connections, frame or self.frame, self.world, force=set(requested),
+            authenticate=set(requested) if authenticate else None, activate=activate,
+        )
         self.storage.save_connections(
             {key: self.connections[key] for key in requested}, replace=replace, clear_active_map=frame_changed,
         )
@@ -136,15 +155,12 @@ class Platform:
             self.active_map_id = None
 
     async def auto_connect_drones(self) -> None:
-        saved = self.storage.load_connections()
-        if not saved:
+        if not self.connections:
             await self.connect_drones()
             return
-        for drone_id, connection in saved.items():
+        for drone_id in self.connections:
             try:
-                await self.connect_drones(drones=[plugins_api.DroneConnectSpec(
-                    drone_id=drone_id, plugin_id=connection.plugin_id, config=connection.config,
-                )])
+                await self._replace_connections(self.connections, self.frame, self.world, force={drone_id})
             except (OSError, KeyError, ValueError, RuntimeError) as exc:
                 logger.warning("无人机 %s 自动重连失败：%s", drone_id, exc)
 
@@ -200,6 +216,8 @@ class Platform:
     async def _activate_map(
         self, external_map: ExternalMap, transform: FleetTransform | None, *, data: dict[str, Any] | None = None,
     ) -> ExternalMap:
+        if self.manual.busy:
+            raise FleetConflict("单机控制运行中，暂不可切换场地")
         frame = self._map_frame(external_map, transform)
         await self._replace_connections(self.connections, frame, self.world, force=set())
         self.storage.activate_map(external_map, frame.fleet_transform, data=data)
@@ -210,7 +228,7 @@ class Platform:
 
     async def world_in_frame(self, frame: FrameConfig) -> WorldKB:
         kb = await self.world.snapshot()
-        if self._adapter_frame(frame) == self._connected_frame:
+        if self._adapter_frame(frame) == self._adapter_frame(self._connected_frame):
             return kb
         adapter_frame = self._adapter_frame(frame)
         for drone_id, adapter in self.drones.items():
@@ -230,10 +248,12 @@ class Platform:
         await self._replace_connections(self.connections, frame, world, force=set())
 
     @staticmethod
-    def _adapter_frame(frame: FrameConfig) -> FrameConfig:
+    def _adapter_frame(frame: FrameConfig, adapter: DronePlugin | None = None) -> FrameConfig:
+        if adapter is not None and adapter.uses_task_flight_limits:
+            return frame
         return frame.model_copy(update={"geofence_polygon": [], "no_fly_zones": [], "min_alt": 0.5, "max_alt": 50.0})
 
-    def _bind_adapter(self, adapter: DronePlugin, world: WorldStore) -> None:
+    def _bind_adapter(self, adapter: DronePlugin, world: WorldStore | None) -> None:
         bind = getattr(adapter, "bind_telemetry", None)
         if not callable(bind):
             raise ValueError("机群遥测插件须支持 bind_telemetry")
@@ -241,17 +261,20 @@ class Platform:
 
     async def _replace_connections(
         self, connections: dict[str, DroneConnection], frame: FrameConfig, world: WorldStore,
-        *, force: set[str],
+        *, force: set[str], authenticate: set[str] | None = None, activate: bool = False,
     ) -> None:
-        adapter_frame = self._adapter_frame(frame)
         previous_frame = self._connected_frame
-        staging = WorldStore(self.clock, heartbeat_timeout=self.config.world.heartbeat_timeout_sec)
+        connections = dict(connections)
+        current = self.fleet.adapters
         pending: dict[str, DronePlugin] = {}
         aligned: list[DronePlugin] = []
         try:
-            if adapter_frame != previous_frame:
-                for drone_id in connections.keys() - force:
-                    adapter = self.drones[drone_id]
+            if frame != previous_frame:
+                for drone_id in (connections.keys() & current.keys()) - force:
+                    adapter = current[drone_id]
+                    adapter_frame = self._adapter_frame(frame, adapter)
+                    if adapter_frame == self._adapter_frame(previous_frame, adapter):
+                        continue
                     if await adapter.update_frame(adapter_frame) is None:
                         force.add(drone_id)
                     else:
@@ -269,33 +292,57 @@ class Platform:
 
             for drone_id, (adapter, config) in configurations.items():
                 pending[drone_id] = adapter
-                self._bind_adapter(adapter, staging)
-                await adapter.connect(config, adapter_frame)
+                self._bind_adapter(adapter, None)
+                await adapter.connect(config, self._adapter_frame(frame, adapter))
+                connection = connections[drone_id]
+                saved = {
+                    key: value for key, value in connection.config.items()
+                    if key not in type(config).model_fields or not type(config).model_fields[key].exclude
+                }
+                # 连接时使用 Schema 声明的临时字段，写入机群档案前移除。
+                connections[drone_id] = replace(connection, config=saved)
+                if authenticate is not None and drone_id in authenticate:
+                    if not self.fleet.verify(adapter):
+                        raise OSError(f"{drone_id} 未通过适配器握手或能力自检")
+                    entry = self.fleet.authenticate_connection(
+                        connections[drone_id], method="auto_handshake", note=None, authenticated=True,
+                    )
+                    entry.activated = activate
+                    connections[drone_id] = entry
         except (httpx.HTTPError, TimeoutError, OSError) as exc:
             await self._disconnect(pending)
             for adapter in aligned:
-                await adapter.update_frame(previous_frame)
+                await adapter.update_frame(self._adapter_frame(previous_frame, adapter))
             raise OSError(f"连接机群失败：{exc!s}") from exc
         except (ValueError, KeyError, RuntimeError, asyncio.CancelledError):
             await self._disconnect(pending)
             for adapter in aligned:
-                await adapter.update_frame(previous_frame)
+                await adapter.update_frame(self._adapter_frame(previous_frame, adapter))
             raise
 
-        removed = self.drones.keys() - connections.keys()
-        await self._disconnect({key: self.drones[key] for key in removed | pending.keys() if key in self.drones})
+        removed = current.keys() - connections.keys()
+        await self._disconnect({key: current[key] for key in removed | pending.keys() if key in current})
         await world.remove_drones(removed | pending.keys())
-        self.drones = {key: pending[key] if key in pending else self.drones[key] for key in connections}
-        transferred = self.drones if world is not self.world else pending
+        adapters = {key: adapter for key, adapter in (current | pending).items() if key in connections}
+        active = {key: adapter for key, adapter in adapters.items() if connections[key].activated}
+        transferred = adapters if world is not self.world else pending
         for drone_id, adapter in transferred.items():
-            self._bind_adapter(adapter, world)
+            if drone_id in active:
+                if drone_id in pending:
+                    await world.admit_drone(adapter.get_latest_state())
+                self._bind_adapter(adapter, world)
+            else:
+                self._bind_adapter(adapter, None)
             adapter.bind_payload_handler(self.on_payload_packet)
-            if drone_id in pending or adapter in aligned:
+        for drone_id, adapter in active.items():
+            if adapter in aligned:
                 state = adapter.get_latest_state()
                 await world.update_telemetry(state, received_at=state.last_heartbeat_ts)
+        self.fleet.adapters = adapters
+        self.drones = active
         self.connections = connections
         self.world = world
-        self._connected_frame = adapter_frame
+        self._connected_frame = frame
 
     @staticmethod
     async def _disconnect(drones: dict[str, DronePlugin]) -> None:
@@ -330,9 +377,12 @@ class Platform:
                     await asyncio.wait([run.task])
         finally:
             try:
-                await self._disconnect(self.drones)
+                await self.manual.close()
             finally:
-                self.storage.close()
+                try:
+                    await self._disconnect(self.fleet.adapters)
+                finally:
+                    self.storage.close()
 
 
 @asynccontextmanager

@@ -1,0 +1,6 @@
+# 每行 SSID|PASSWORD，从上到下优先级递减。开放网络的密码留空。
+# 示例密码请替换，实际配置文件仅允许 root 读取。
+Lab-WiFi|lab-example-password
+Field-Router|field-example-password
+Phone-Hotspot|phone-example-password
+Open-Field-Network|

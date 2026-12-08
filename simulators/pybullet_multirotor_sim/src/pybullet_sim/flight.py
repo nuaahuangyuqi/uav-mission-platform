@@ -13,14 +13,14 @@ from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from numpy.typing import NDArray
 from shapely import intersects_xy
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from .cargo import BOX_HALF_EXTENTS, GROUND_BOX_HEIGHT, MAX_FALL_SECONDS, Cargo
 from .scene import XYZ, Scene, build_scene
 from .wire import (
     CACHE_LIMIT, CARGO_DROPPER, DROP_PAYLOAD, SKILLS, Command, DroneConfiguration, DropPayload,
-    FleetDroneConfiguration, Goto, GroundPose, Hover, Params, ReturnHome, Status, StopMode, Takeoff,
+    FleetDroneConfiguration, Goto, GroundPose, Hover, ManualControl, Params, ReturnHome, Status, StopMode, Takeoff,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,7 @@ MAX_SPEED = 3.5
 MAX_CLIMB_SPEED = 2.2
 MAX_DESCENT_SPEED = 1.6
 REFERENCE_ACCELERATION = 3.0
+DEADMAN_SEC = 0.6
 
 
 def angle(yaw: float) -> float:
@@ -130,6 +131,10 @@ class Drone:
     payloads: list[str] = field(default_factory=lambda: ["rgbd_camera"])
     battery_pct: float = 100.0
     motion: Motion | None = None
+    manual: ManualControl | None = None
+    manual_until: float = 0.0
+    manual_landing: bool = False
+    touchdown_sec: float = 0.0
     terminal: OrderedDict[str, Command] = field(default_factory=OrderedDict)
     configured_tick: int = 0
     recovery_body: int | None = None
@@ -147,7 +152,9 @@ class Drone:
         motion = self.motion
         return {
             "drone_id": self.drone_id,
-            "status": ("RTL" if motion.skill == "RTL" else "EXECUTING") if motion else self.resting_status,
+            "status": ("RTL" if motion.skill == "RTL" else "EXECUTING") if motion else (
+                "MANUAL" if self.manual is not None and self.position[2] > 0.05 else self.resting_status
+            ),
             "pose": self.pose(),
             "home_pose": {"x": self.home[0], "y": self.home[1], "z": self.home[2], "yaw": self.home_yaw},
             "battery_pct": self.battery_pct,
@@ -187,6 +194,7 @@ class Fleet:
         self.events: deque[tuple[int, dict[str, Any]]] = deque(maxlen=CACHE_LIMIT)
         self.max_alt = scene.frame.max_alt
         self.fence = Polygon(scene.frame.geofence_polygon)
+        self.manual_fence = self.fence.buffer(-RADIUS)
         self.drop_zones = {zone.zone_id: Polygon(zone.polygon) for zone in scene.drop_zones}
         # 起飞点为机身和障碍物留出半径，飞行中则由 Bullet 检测真实接触。
         blocked = unary_union([Polygon(obstacle.polygon).buffer(RADIUS) for obstacle in scene.obstacles])
@@ -366,6 +374,8 @@ class Fleet:
         except ValueError as exc:
             self._terminal(drone, command, "FAILED", str(exc))
             return command.model_dump()
+        self._release_manual(drone)
+        drone.manual_landing = False
         if motion is None:
             self._terminal(drone, command, "SUCCEEDED")
         else:
@@ -405,13 +415,72 @@ class Fleet:
             "drone_status": drone.resting_status,
         }
 
-    def emergency_stop(self, drone_id: str, mode: StopMode) -> dict[str, bool]:
+    def emergency_stop(
+        self, drone_id: str, mode: StopMode, *, pending_cmd_ids: list[str] | None = None,
+    ) -> dict[str, bool]:
         drone = self._require_drone(drone_id)
         self._preempt(drone)
+        for cmd_id in pending_cmd_ids or ():
+            # 急停先于在途启动包到达时，仍以同一 ID 的终态拒绝后续启动。
+            if drone.query(cmd_id) is None:
+                self._terminal(drone, Command(cmd_id=cmd_id), "PREEMPTED")
         if mode == "RTL":
             drone.motion = self._build_motion(drone, Command(cmd_id=uuid4().hex), mode, {})
             drone.recovery_body = None
         return {"accepted": True}
+
+    def set_manual_control(self, drone_id: str, control: ManualControl) -> None:
+        drone = self._require_drone(drone_id)
+        if not control.moving:
+            self._release_manual(drone)
+            return
+        if drone.motion is not None:
+            self._preempt(drone)
+        if drone.manual is None:
+            self._hold_here(drone)
+        if control.up_mps >= 0.2:
+            drone.manual_landing = False
+        drone.manual = control
+        drone.manual_until = self.sim_time + DEADMAN_SEC
+
+    def _release_manual(self, drone: Drone) -> None:
+        if drone.manual is not None:
+            drone.manual = None
+            self._hold_here(drone)
+        drone.touchdown_sec = 0.0
+
+    def _manual_reference(self, drone: Drone, control: ManualControl) -> None:
+        x, y, z = drone.position
+        hx, hy, hz = drone.hold
+        grounded = z <= 0.05
+        if grounded and control.up_mps < 0 and z > 0:
+            drone.touchdown_sec += DT
+            if drone.touchdown_sec >= DEADMAN_SEC:
+                drone.manual_landing = True
+                self._release_manual(drone)
+                return
+        else:
+            drone.touchdown_sec = 0.0
+        if not grounded:
+            c, s = cos(drone.yaw), sin(drone.yaw)
+            vx = control.forward_mps * c + control.right_mps * s
+            vy = control.forward_mps * s - control.right_mps * c
+            dx, dy = hx + vx * DT - x, hy + vy * DT - y
+            scale = min(1.0, 0.25 / max(1e-9, dist((0, 0), (dx, dy))))
+            nx, ny = x + dx * scale, y + dy * scale
+            if (nx, ny) != (x, y) and self.manual_fence.covers(LineString([(x, y), (nx, ny)])):
+                hx, hy = nx, ny
+            # 摇杆右偏航为顺时针，ENU 偏航角逆时针为正。
+            direction = angle(drone.hold_yaw - drone.yaw) - control.yaw_rate_rps * DT
+            drone.hold_yaw = angle(drone.yaw + min(0.45, max(-0.45, direction)))
+        else:
+            hx, hy = x, y
+        up = control.up_mps if not grounded or control.up_mps >= 0.2 else 0.0
+        if control.up_mps < 0 and z > 0:
+            up = control.up_mps
+        floor = min(0.025, z)
+        hz = min(self.max_alt, z + 0.25, max(floor, z - 0.25, hz + up * DT))
+        drone.hold = (hx, hy, hz)
 
     def step(self) -> list[dict[str, Any]]:
         self.tick += 1
@@ -552,9 +621,16 @@ class Fleet:
         return motion.segment_start + motion.distance * direction, motion.reference_speed * direction, motion.yaw
 
     def _control(self, drone: Drone) -> NDArray[np.float64]:
+        if drone.manual is not None:
+            if self.sim_time >= drone.manual_until:
+                self._release_manual(drone)
+            else:
+                self._manual_reference(drone, drone.manual)
+        if drone.manual_landing:
+            return np.zeros(4)
         motion = drone.motion
         if motion is None or not motion.waypoints:
-            if drone.resting_status == "IDLE":
+            if drone.resting_status == "IDLE" and (drone.manual is None or drone.manual.up_mps < 0.2):
                 return np.zeros(4)
         elif motion.waypoints[0][2] == 0:
             # 贴地时近地效应会让最低转速仍有升力，切桨后由 Bullet 完成触地。
@@ -593,7 +669,7 @@ class Fleet:
         if drone.position[2] > 0:
             drone.battery_pct = max(0.0, drone.battery_pct - 0.08 * DT)
         motion = drone.motion
-        if motion is None and drone.recovery_body is None:
+        if motion is None and drone.recovery_body is None and drone.manual is None and not drone.manual_landing:
             return
         contacts = p.getContactPoints(bodyA=drone.body, physicsClientId=self.client) or ()
         cargo_bodies = {aircraft.cargo.body for aircraft in self.drones.values() if aircraft.cargo is not None}
@@ -607,6 +683,20 @@ class Fleet:
         )
         if separated:
             drone.recovery_body = None
+        if drone.manual_landing and drone.resting_status == "IDLE" and any(hit[2] == self.ground for hit in contacts):
+            drone.manual_landing = False
+            self._hold_here(drone)
+        if drone.manual is not None and (obstacle_contacts or not self.fence.covers(Point(x, y)) or z > self.max_alt + 0.05):
+            self._release_manual(drone)
+            if obstacle_contacts:
+                hit = obstacle_contacts[0]
+                nx, ny, nz = hit[7]
+                drone.hold = (x + 0.20 * nx, y + 0.20 * ny, min(self.max_alt, max(0.0, z + 0.20 * nz)))
+                drone.recovery_body = hit[2]
+            else:
+                px, py, pz = previous_position
+                drone.hold = (px, py, min(self.max_alt, pz))
+            self._reset_controller(drone)
         if motion is None:
             return
         contact = next((hit for hit in obstacle_contacts if not recovering or hit[2] != drone.recovery_body), None)
@@ -694,6 +784,8 @@ class Fleet:
         drone.hold_yaw = drone.yaw
 
     def _preempt(self, drone: Drone) -> None:
+        self._release_manual(drone)
+        drone.manual_landing = False
         if drone.recovery_body is None:
             self._hold_here(drone)
         if drone.motion is not None and drone.motion.skill == DROP_PAYLOAD:

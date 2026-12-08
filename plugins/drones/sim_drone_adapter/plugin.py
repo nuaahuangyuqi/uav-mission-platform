@@ -55,6 +55,8 @@ class SimDroneConfig(BaseModel):
 
 class SimDroneAdapter(DronePlugin):
     drone_id = "uav_1"
+    supports_single_commands = True
+    supports_manual_control = True
 
     def __init__(self, *, clock: ClockProvider | None = None, world_store: WorldStore | None = None) -> None:
         self.bind_telemetry(clock=clock, world_store=world_store)
@@ -64,6 +66,7 @@ class SimDroneAdapter(DronePlugin):
         self._raw_state: dict[str, Any] | None = None
         self._payload_handler: PayloadCallback | None = None
         self._signals: dict[str, set[asyncio.Queue[Signal]]] = defaultdict(set)
+        self._manual_launch: dict[str, asyncio.Event] = {}
 
     def bind_telemetry(self, *, clock: ClockProvider | None = None, world_store: WorldStore | None = None) -> None:
         self._clock = clock if clock is not None else SimClock(extrapolate=True)
@@ -372,6 +375,9 @@ class SimDroneAdapter(DronePlugin):
     ) -> dict[str, Any]:
         signals: asyncio.Queue[Signal] = asyncio.Queue()
         self._signals[cmd_id].add(signals)
+        launch = asyncio.Event() if cmd_id.startswith("manual_") else None
+        if launch is not None:
+            self._manual_launch[cmd_id] = launch
         try:
             path = f"{self._drone_path}/skill/execute"
             payload = {"cmd_id": cmd_id, "skill_name": skill_name, "params": self._command_params(skill_name, params)}
@@ -407,6 +413,8 @@ class SimDroneAdapter(DronePlugin):
                 logger.info("指令启动回执 drone_id=%s cmd_id=%s skill_name=%s http_status=%s status=%s post_ms=%.1f",
                             self.drone_id, cmd_id, skill_name, response.status_code, record["status"],
                             (perf_counter() - started) * 1000)
+            if launch is not None:
+                launch.set()
             if record["status"] == "RUNNING":
                 indefinite = skill_name == "HOVER" and params.get("duration") is None
                 record = await self._wait_for_terminal(cmd_id, signals, progress_cb, indefinite=indefinite)
@@ -418,6 +426,9 @@ class SimDroneAdapter(DronePlugin):
                 await progress_cb(1.0)
             return record
         finally:
+            if launch is not None:
+                launch.set()
+            self._manual_launch.pop(cmd_id, None)
             self._signals[cmd_id].discard(signals)
             if not self._signals[cmd_id]:
                 del self._signals[cmd_id]
@@ -498,6 +509,9 @@ class SimDroneAdapter(DronePlugin):
     async def cancel_skill(self, cmd_id: str, timeout_sec: float = 3.0) -> bool:
         started = perf_counter()
         try:
+            if (launch := self._manual_launch.get(cmd_id)) is not None:
+                # 先拿到启动回执，避免取消请求先于启动请求抵达执行端。
+                await asyncio.wait_for(launch.wait(), timeout_sec)
             response = await self._client().post(
                 f"{self._drone_path}/skill/cancel", json={"cmd_id": cmd_id}, timeout=timeout_sec,
             )
@@ -523,7 +537,10 @@ class SimDroneAdapter(DronePlugin):
         started = perf_counter()
         cmd_id = self._latest.active_cmd_id if self._latest is not None else None
         try:
-            response = await self._client().post(f"{self._drone_path}/emergency_stop", json={"mode": mode})
+            body: dict[str, Any] = {"mode": mode}
+            if pending := [key for key, launch in self._manual_launch.items() if not launch.is_set()]:
+                body["pending_cmd_ids"] = pending
+            response = await self._client().post(f"{self._drone_path}/emergency_stop", json=body)
             response.raise_for_status()
         except (httpx.HTTPError, OSError) as exc:
             cause = _error_summary(exc)
@@ -532,3 +549,19 @@ class SimDroneAdapter(DronePlugin):
             raise OSError(f"{self.drone_id} 急停请求失败：{cause}") from exc
         logger.info("急停回执 drone_id=%s cmd_id=%s mode=%s http_status=%s latency_ms=%.1f", self.drone_id,
                     cmd_id, mode, response.status_code, (perf_counter() - started) * 1000)
+
+    async def set_manual_control(
+        self, forward_mps: float, right_mps: float, up_mps: float, yaw_rate_rps: float,
+    ) -> bool:
+        try:
+            response = await self._client().post(
+                f"{self._drone_path}/manual_control", timeout=0.2,
+                json={"forward_mps": forward_mps, "right_mps": right_mps,
+                      "up_mps": up_mps, "yaw_rate_rps": yaw_rate_rps},
+            )
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise OSError("仿真遥控请求失败") from exc
+        return True

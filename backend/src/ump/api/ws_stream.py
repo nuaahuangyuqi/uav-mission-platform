@@ -1,9 +1,12 @@
 import asyncio
 from contextlib import suppress
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
+from ump.core.manual_control import ControlError, ControlFrame
 from ump.core.models import PlanGraph, PointENU, WorldKB
 
 from .missions_api import MissionRun
@@ -47,6 +50,10 @@ async def mission_stream(socket: WebSocket, run_id: str) -> None:
         try:
             while True:
                 world = await scheduler.world_store.snapshot()
+                # 已结束的运行持有旧 WorldStore，当前机群权限仍适用于该流。
+                world = world.model_copy(update={
+                    "drones": {key: value for key, value in world.drones.items() if key in platform.drones},
+                })
                 await send("world_snapshot", world.model_dump(mode="json"))
                 revision = scheduler.graph_stream_revision
                 if revision != graph_revision and (graph := scheduler.active_graph) is not None:
@@ -84,3 +91,73 @@ async def mission_stream(socket: WebSocket, run_id: str) -> None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+
+
+@router.websocket("/ws/drones/{drone_id}/control")
+async def drone_control_stream(socket: WebSocket, drone_id: str) -> None:
+    platform = socket.app.state.platform
+    origin = socket.headers.get("origin")
+    host = socket.headers.get("host")
+    if origin and origin not in {
+        f"http://{host}", f"https://{host}", *platform.config.platform.cors_origins,
+    }:
+        await socket.close(code=4403)
+        return
+    owner = uuid4().hex
+    async with platform.lock:
+        try:
+            platform.manual.claim(drone_id, owner)
+        except ControlError as exc:
+            await socket.close(code=4000 + exc.status, reason=str(exc)[:40])
+            return
+    await socket.accept()
+    incoming = asyncio.create_task(socket.receive_json())
+    loop = asyncio.get_running_loop()
+    next_snapshot = loop.time()
+    try:
+        while True:
+            done, _ = await asyncio.wait({incoming}, timeout=max(0, next_snapshot - loop.time()))
+            if incoming in done:
+                message = incoming.result()
+                incoming = asyncio.create_task(socket.receive_json())
+                if not isinstance(message, dict):
+                    await socket.close(code=4400, reason="Invalid frame")
+                    return
+                kind = message.pop("type", None)
+                if kind == "ping":
+                    await socket.send_json({"type": "pong"})
+                elif kind == "rc":
+                    try:
+                        frame = ControlFrame.model_validate(message)
+                        async with platform.lock:
+                            await platform.manual.apply_frame(drone_id, frame, owner=owner)
+                    except (ControlError, OSError, ValidationError) as exc:
+                        status = exc.status if isinstance(exc, ControlError) else 503 if isinstance(exc, OSError) else 422
+                        await socket.send_json({"type": "error", "status": status, "detail": str(exc)})
+                else:
+                    await socket.close(code=4400, reason="Invalid frame type")
+                    return
+            if loop.time() >= next_snapshot:
+                session = platform.manual.sessions.get(drone_id)
+                if session is None or session.owner != owner:
+                    await socket.close(code=4409, reason="Control released")
+                    return
+                state = (await platform.world.snapshot()).drones.get(drone_id)
+                command = platform.manual.active.get(drone_id)
+                await socket.send_json({
+                    "type": "snapshot", "timestamp": platform.clock.now(),
+                    "telemetry": state.model_dump(mode="json") if state is not None else None,
+                    "command": command.model_dump(mode="json") if command is not None else None,
+                })
+                next_snapshot = loop.time() + 0.08
+    except (WebSocketDisconnect, OSError, ValueError):
+        return
+    finally:
+        incoming.cancel()
+        with suppress(asyncio.CancelledError, WebSocketDisconnect, ValueError):
+            await incoming
+        async with platform.lock:
+            try:
+                await platform.manual.release(drone_id, owner=owner)
+            except (ControlError, OSError):
+                await socket.app.state.platform.check_heartbeats()

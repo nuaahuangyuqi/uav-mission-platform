@@ -121,6 +121,12 @@ export function sceneShapes(scene: MapSceneSnapshot, covered: Shape[] = emptyCov
     }
   }
   if (scene.selectedRoute?.length) shapes.push({ key: 'selected-node-route', points: scene.selectedRoute, color: '#ffda79', width: 4 });
+  if (scene.controlTarget) {
+    const { point, from } = scene.controlTarget;
+    const distance = Math.hypot(point.x - from.x, point.y - from.y).toFixed(1);
+    shapes.push({ key: 'control-target-guide', points: [from, point], color: '#55dfd6', dash: true, width: 2 });
+    shapes.push({ key: 'control-target-point', points: [point], color: '#55dfd6', label: '目标 · ' + distance + ' m' });
+  }
   if (layers.tracks) for (const [id, points] of Object.entries(scene.tracks)) {
     if (points.length > 1) shapes.push({ key: 'track-' + id, points, color: '#51f0e6' });
   }
@@ -147,9 +153,9 @@ export function scaleInfo(metersPerPixel: number) {
   return { scalePx: Math.min(140, distance / metersPerPixel),
     scaleLabel: distance >= 1000 ? distance / 1000 + ' km' : Number(distance.toPrecision(3)) + ' m' };
 }
-export function siteGrid(frame?: Frame) {
+export function siteGrid(frame?: Frame, spacing?: 2 | 10) {
   const outdoor = frame?.mode === 'outdoor';
-  const step = outdoor ? 10 : 2;
+  const step = spacing ?? (outdoor ? 10 : 2);
   let left = 0, right = 0, bottom = 0, top = 0;
   const fence = frame?.geofence_polygon;
   if (!fence?.length) {

@@ -2,16 +2,25 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ump.core.models import ExternalMap, FleetTransform, parse_external_map
 from ump.core.scheduler import SchedulerState
+
+AuthStatus = Literal["PENDING", "AUTHENTICATED", "REJECTED"]
 
 
 @dataclass
 class DroneConnection:
     plugin_id: str
     config: dict[str, Any]
+    auth_status: AuthStatus = "PENDING"
+    auth_token: str | None = None
+    auth_note: str | None = None
+    authenticated_at: float | None = None
+    activated: bool = False
+    auth_method: str | None = None
+    auth_updated_at: float | None = None
 
 
 @dataclass
@@ -42,6 +51,19 @@ class PlatformStorage:
                 failure_reason TEXT, started_at REAL NOT NULL, finished_at REAL NOT NULL
             );
         """)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(drone_connections)")}
+        with self._db:
+            for name, definition in {
+                "auth_status": "TEXT NOT NULL DEFAULT 'PENDING'",
+                "auth_token": "TEXT",
+                "auth_note": "TEXT",
+                "authenticated_at": "REAL",
+                "activated": "INTEGER NOT NULL DEFAULT 0",
+                "auth_method": "TEXT",
+                "auth_updated_at": "REAL",
+            }.items():
+                if name not in columns:
+                    self._db.execute(f"ALTER TABLE drone_connections ADD COLUMN {name} {definition}")
 
     def close(self) -> None:
         self._db.close()
@@ -87,22 +109,37 @@ class PlatformStorage:
 
     def load_connections(self) -> dict[str, DroneConnection]:
         return {
-            drone_id: DroneConnection(plugin_id, json.loads(config))
-            for drone_id, plugin_id, config in self._db.execute(
-                "SELECT drone_id, plugin_id, config_json FROM drone_connections"
+            drone_id: DroneConnection(plugin_id, json.loads(config), status, token, note, authenticated_at,
+                                      bool(activated) and status == "AUTHENTICATED", method, updated_at)
+            for drone_id, plugin_id, config, status, token, note, authenticated_at, activated, method, updated_at
+            in self._db.execute(
+                "SELECT drone_id, plugin_id, config_json, auth_status, auth_token, auth_note, "
+                "authenticated_at, activated, auth_method, auth_updated_at FROM drone_connections"
             )
         }
 
     def save_connections(
-        self, connections: dict[str, DroneConnection], *, replace: bool, clear_active_map: bool,
+        self, connections: dict[str, DroneConnection], *, replace: bool = False, clear_active_map: bool = False,
+        remove: set[str] | None = None,
     ) -> None:
         with self._db:
             if replace:
                 self._db.execute("DELETE FROM drone_connections")
+            if remove:
+                self._db.executemany("DELETE FROM drone_connections WHERE drone_id = ?", [(key,) for key in remove])
             self._db.executemany("""
-                INSERT INTO drone_connections (drone_id, plugin_id, config_json) VALUES (?, ?, ?)
-                ON CONFLICT(drone_id) DO UPDATE SET plugin_id = excluded.plugin_id, config_json = excluded.config_json
-            """, [(drone_id, entry.plugin_id, json.dumps(entry.config)) for drone_id, entry in connections.items()])
+                INSERT INTO drone_connections (drone_id, plugin_id, config_json, auth_status, auth_token,
+                    auth_note, authenticated_at, activated, auth_method, auth_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(drone_id) DO UPDATE SET plugin_id = excluded.plugin_id, config_json = excluded.config_json,
+                    auth_status = excluded.auth_status, auth_token = excluded.auth_token, auth_note = excluded.auth_note,
+                    authenticated_at = excluded.authenticated_at, activated = excluded.activated,
+                    auth_method = excluded.auth_method, auth_updated_at = excluded.auth_updated_at
+            """, [
+                (key, entry.plugin_id, json.dumps(entry.config), entry.auth_status, entry.auth_token,
+                 entry.auth_note, entry.authenticated_at, entry.activated, entry.auth_method, entry.auth_updated_at)
+                for key, entry in connections.items()
+            ])
             if clear_active_map:
                 self._db.execute("UPDATE maps SET is_active = 0 WHERE is_active = 1")
 

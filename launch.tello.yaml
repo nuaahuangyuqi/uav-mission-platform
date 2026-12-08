@@ -1,0 +1,30 @@
+# Mac 连上 TELLO-XXXXXX Wi-Fi 后运行 ./scripts/launch.py -c launch.tello.yaml
+run_mode: foreground
+kill_occupied_ports: false
+python_bin: /opt/homebrew/Caskroom/miniforge/base/envs/ump/bin/python
+
+services:
+  simulator: skip
+  backend: start
+  frontend: start
+
+simulator:
+  type: simple
+  host: 127.0.0.1
+  port: 9200
+
+backend:
+  config_file: ump.yaml
+  host: 127.0.0.1
+  port: 8000
+  startup_timeout_sec: 15
+  clock_mode: realtime
+  auto_connect_sim: false
+  sync_sim_drones: false
+  reload: false
+  db_path: experiments/tello_platform_state.db
+
+frontend:
+  host: 127.0.0.1
+  port: 5173
+  startup_timeout_sec: 15

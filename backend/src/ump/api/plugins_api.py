@@ -1,15 +1,23 @@
+import asyncio
+import logging
 from dataclasses import asdict
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from ump.core.config import SystemConfig
+from ump.core.fleet import FleetConflict, FleetDroneEntry
+from ump.core.manual_control import ControlError, ControlFrame, SingleCommandHistory, SingleCommandRecord, StopMode
 from ump.core.models import DroneState, ExternalMap, FleetTransform, FrameConfig, parse_external_map
 from ump.core.registry import PLUGIN_TYPES
-from ump.interfaces import DronePlugin
+from ump.interfaces import DiscoveredDrone, DronePlugin
+
+if TYPE_CHECKING:
+    from ump.main import Platform
 
 router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
 
 
 class DroneConnectSpec(BaseModel):
@@ -24,6 +32,40 @@ class ConnectRequest(BaseModel):
     frame: FrameConfig | None = None
     drones: list[DroneConnectSpec] | None = None
     replace: bool = False
+    config: dict[str, Any] = Field(default_factory=dict)
+    activate: bool | None = None
+    auto_activate: bool | None = None
+    auto_authenticate: bool = False
+    auth_status: Literal["PENDING"] | None = None
+
+
+class FleetSelection(BaseModel):
+    drone_ids: list[str] = Field(min_length=1)
+
+
+class DiscoverRequest(BaseModel):
+    timeout_sec: float = Field(default=2.5, ge=0.5, le=10.0)
+    plugin_ids: list[str] | None = None
+
+
+class FleetActivation(FleetSelection):
+    activated: bool
+
+
+class FleetAuthentication(FleetSelection):
+    action: Literal["approve", "reject", "revoke"]
+    method: str = Field(default="auto_handshake", min_length=1, max_length=64)
+    credential: SecretStr | None = None
+    note: str | None = Field(default=None, max_length=512)
+
+
+class SingleCommandRequest(BaseModel):
+    skill_name: str = Field(min_length=1)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class EmergencyStopRequest(BaseModel):
+    mode: StopMode
 
 
 class ActivateMapRequest(BaseModel):
@@ -99,19 +141,171 @@ async def list_drones(request: Request) -> list[DroneState]:
 async def connect_drones(request: Request, body: ConnectRequest = ConnectRequest()) -> list[DroneState]:
     platform = request.app.state.platform
     async with platform.lock:
-        if platform.running:
-            raise HTTPException(409, "任务运行中，机群连接暂不可修改")
-        try:
-            await platform.connect_drones(
-                body.drone_ids, plugin_id=body.plugin_id, frame=body.frame,
-                drones=body.drones, replace=body.replace,
-            )
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(503, str(exc)) from exc
+        await _connect(platform, body, legacy=True)
         await platform.check_heartbeats()
         return list((await platform.world.snapshot()).drones.values())
+
+
+async def _connect(platform: "Platform", body: ConnectRequest, *, legacy: bool) -> None:
+    if body.activate is not None and body.auto_activate is not None and body.activate != body.auto_activate:
+        raise HTTPException(422, "activate 与 auto_activate 的取值须一致")
+    activate = body.activate if body.activate is not None else body.auto_activate
+    if body.auth_status == "PENDING" and (activate or body.auto_authenticate):
+        raise HTTPException(422, "待认证接入不能同时开启自动认证或激活")
+    if activate is None and (not legacy or body.auth_status == "PENDING"):
+        activate = False
+    try:
+        await platform.connect_drones(
+            body.drone_ids, plugin_id=body.plugin_id, frame=body.frame, drones=body.drones,
+            replace=body.replace, config=body.config, auto_activate=activate, auto_authenticate=body.auto_authenticate,
+        )
+    except FleetConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.get("/fleet")
+async def list_fleet(request: Request) -> list[FleetDroneEntry]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        await platform.check_heartbeats()
+        return await platform.fleet.entries()
+
+
+@router.post("/fleet/connect")
+async def connect_fleet(request: Request, body: ConnectRequest = ConnectRequest()) -> list[FleetDroneEntry]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        await _connect(platform, body, legacy=False)
+        return await platform.fleet.entries()
+
+
+@router.post("/fleet/discover")
+async def discover_fleet(request: Request, body: DiscoverRequest = DiscoverRequest()) -> list[DiscoveredDrone]:
+    registry = request.app.state.platform.registry
+    registrations = [
+        entry for entry in registry.by_category("drone")
+        if body.plugin_ids is None or entry.manifest.id in body.plugin_ids
+    ]
+    results = await asyncio.gather(*(
+        type(entry.plugin).discover(timeout_sec=body.timeout_sec) for entry in registrations
+    ), return_exceptions=True)
+    discovered: dict[tuple[str, str], DiscoveredDrone] = {}
+    for entry, result in zip(registrations, results, strict=True):
+        manifest = entry.manifest
+        if isinstance(result, BaseException):
+            logger.warning("无人机适配器 %s 发现失败：%s", manifest.id, result)
+            continue
+        for drone in result:
+            discovered.setdefault(
+                (manifest.id, drone.endpoint),
+                drone.model_copy(update={"plugin_id": manifest.id, "plugin_name": manifest.name}),
+            )
+    return list(discovered.values())
+
+
+@router.post("/fleet/disconnect")
+async def disconnect_fleet(request: Request, body: FleetSelection) -> list[FleetDroneEntry]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return await platform.fleet.disconnect(body.drone_ids)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except FleetConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+
+@router.post("/fleet/authenticate")
+async def authenticate_fleet(request: Request, body: FleetAuthentication) -> list[FleetDroneEntry]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return await platform.fleet.register_auth(
+                body.drone_ids, action=body.action, method=body.method,
+                credential=body.credential.get_secret_value() if body.credential is not None else None, note=body.note,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except FleetConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/fleet/activate")
+async def activate_fleet(request: Request, body: FleetActivation) -> list[FleetDroneEntry]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return await platform.fleet.activate(body.drone_ids, body.activated)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except FleetConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/drones/{drone_id}/commands", status_code=202)
+async def start_command(request: Request, drone_id: str, body: SingleCommandRequest) -> SingleCommandRecord:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return await platform.manual.start(drone_id, body.skill_name, body.params)
+        except ControlError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+
+@router.get("/drones/{drone_id}/commands")
+async def commands(request: Request, drone_id: str) -> SingleCommandHistory:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return platform.manual.history(drone_id)
+        except ControlError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.post("/drones/{drone_id}/commands/cancel")
+async def cancel_command(request: Request, drone_id: str) -> dict[str, bool]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            return {"cancelled": await platform.manual.cancel(drone_id)}
+        except ControlError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+
+@router.post("/drones/{drone_id}/emergency_stop")
+async def emergency_stop(request: Request, drone_id: str, body: EmergencyStopRequest) -> dict[str, bool]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            await platform.manual.emergency_stop(drone_id, body.mode)
+        except ControlError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    return {"accepted": True}
+
+
+@router.post("/drones/{drone_id}/manual_control")
+async def manual_control(request: Request, drone_id: str, body: ControlFrame) -> dict[str, bool]:
+    platform = request.app.state.platform
+    async with platform.lock:
+        try:
+            await platform.manual.apply_frame(drone_id, body)
+        except ControlError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    return {"accepted": True}
 
 
 @router.post("/drones/{drone_id}/recover")
@@ -120,6 +314,8 @@ async def recover_drone(request: Request, drone_id: str, body: DroneRecoveryRequ
     async with platform.lock:
         if platform.running:
             raise HTTPException(409, "任务运行中，请通过任务控制区操作")
+        if platform.manual.is_busy(drone_id):
+            raise HTTPException(409, "该无人机正在接受单机控制")
         adapter = platform.drones.get(drone_id)
         if adapter is None:
             raise HTTPException(404, "无人机未接入")
@@ -230,6 +426,8 @@ async def import_map_from_sim(request: Request, body: ImportSimMapRequest | None
                 continue
             try:
                 return await platform.activate_imported_map(candidate, data)
+            except FleetConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
             except (KeyError, OSError, ValueError) as exc:
                 raise HTTPException(400, str(exc)) from exc
         if failure is not None:
@@ -249,6 +447,8 @@ async def activate_map(
             raise HTTPException(404, "地图不存在")
         try:
             return await platform.activate_map(map_id, body.fleet_transform)
+        except FleetConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except (KeyError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
         except OSError as exc:

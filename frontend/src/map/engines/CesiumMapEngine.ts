@@ -396,7 +396,7 @@ export class CesiumMapEngine implements IMapEngine {
   private buildGrid() {
     const viewer = this.viewer!;
     const C = this.cesium;
-    const bounds = siteGrid(this.scene?.frame);
+    const bounds = siteGrid(this.scene?.frame, this.scene?.gridStep);
     const light = this.scene?.theme === 'light';
     const signature = JSON.stringify([originOf(this.scene), bounds, light]);
     if (signature === this.gridSignature) return;

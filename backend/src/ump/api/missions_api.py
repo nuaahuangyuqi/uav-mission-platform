@@ -196,6 +196,8 @@ async def start_mission(request: Request, body: MissionRequest) -> dict[str, str
     async with platform.lock:
         if platform.running:
             raise HTTPException(409, "已有任务运行中")
+        if platform.manual.busy:
+            raise HTTPException(409, "单机指令或遥控会话尚未释放")
         result, compiled = await _precheck(request, body)
         if not result.ok or compiled is None:
             raise HTTPException(422, result.model_dump(mode="json"))

@@ -1,0 +1,15 @@
+[Unit]
+Description=UMP onboard PX4 MAVLink serial bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ump-onboard
+SupplementaryGroups=dialout
+ExecStart=/usr/bin/python3 -u /opt/ump-onboard/px4_mavlink_onboard.py --device auto --baud 921600 --broadcast-port 14550
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

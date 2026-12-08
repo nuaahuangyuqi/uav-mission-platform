@@ -43,7 +43,28 @@ export type Drone = {
 export type DroneConnectSpec = {
   drone_id: string; plugin_id?: string; config?: Config;
 };
-export type ConnectRequest = { drones?: DroneConnectSpec[]; replace: boolean };
+export type DiscoveredDrone = {
+  plugin_id: string; plugin_name: string; suggested_drone_id: string;
+  endpoint: string; config: Config; summary: string; details: Config;
+};
+export type ConnectRequest = {
+  drones?: DroneConnectSpec[]; drone_ids?: string[]; plugin_id?: string; config?: Config;
+  replace?: boolean; activate?: boolean; auth_status?: 'PENDING';
+};
+export type FleetEntry = {
+  drone_id: string; plugin_id: string; config_summary: Config;
+  connection_status: 'CONNECTED' | 'DISCONNECTED' | 'OFFLINE';
+  auth_status: 'PENDING' | 'AUTHENTICATED' | 'REJECTED'; auth_note: string | null;
+  auth_method: string | null; updated_at: number | null; authenticated_at: number | null;
+  display_status: 'CONNECTED_INACTIVE' | 'ACTIVE_IDLE' | 'ACTIVE_FLYING' | 'OFFLINE' | 'FAULT' | 'REJECTED';
+  activated: boolean; telemetry: Drone | null; capabilities: string[]; payloads: string[];
+  manual_control_supported: boolean; single_command_supported?: boolean;
+};
+export type SingleCommand = {
+  cmd_id: string; skill_name: string; status: 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'PREEMPTED';
+  progress: number; error: string | null;
+};
+export type ControlFrame = { forward_mps: number; right_mps: number; up_mps: number; yaw_rate_rps: number };
 export type ClockMode = 'sim' | 'realtime';
 export type Health = {
   status: 'ok' | 'degraded'; clock_mode: ClockMode; online_drones: number; total_drones: number;

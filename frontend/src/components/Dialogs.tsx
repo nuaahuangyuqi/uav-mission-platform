@@ -1,10 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { Config, ConnectRequest, Drone, DroneConnectSpec, ExternalMap, FleetTransform, Frame, Issue, Plugin, Validation, XY } from '../types';
+import type { Drone, ExternalMap, FleetTransform, Frame, Issue, Plugin, Validation, XY } from '../types';
 import type { DrawTool } from '../map/types';
 import { locationLabel } from '../utils/labels';
 import AlignmentPreview, { transformOf } from './AlignmentPreview';
-import SchemaForm from './SchemaForm';
 
 export function Modal({ title, onClose, children, footer, small = false }: {
   title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; small?: boolean;
@@ -173,78 +172,5 @@ export function SiteDialog(p: SiteDialogProps) {
       </section>
     </fieldset>
     {p.error && <p role="alert" className="danger-text">{p.error}</p>}
-  </Modal>;
-}
-
-type ConnectionRow = {
-  key: string; id: string; pluginId: string; config: Config; advanced?: boolean;
-};
-const newConnectionRow = (): ConnectionRow =>
-  ({ key: crypto.randomUUID(), id: '', pluginId: '', config: {} });
-
-export function ConnectionsDialog({ close, connect, refresh, busy, error, plugins, drones, running }: {
-  close: () => void; connect: (body: ConnectRequest) => void; refresh: () => void; busy: boolean; error: string;
-  plugins: Plugin[]; drones: Drone[]; running: boolean;
-}) {
-  const [rows, setRows] = useState(() => [newConnectionRow()]);
-  const [replace, setReplace] = useState(false);
-  const [inputError, setInputError] = useState('');
-  const disabled = busy || running;
-  const edit = (key: string, changes: Partial<ConnectionRow>) =>
-    setRows(previous => previous.map(row => row.key === key ? { ...row, ...changes } : row));
-
-  function submit() {
-    const ids = rows.map(row => row.id.trim());
-    if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
-      setInputError('每行须填写非空且不重复的无人机 ID。');
-      return;
-    }
-    setInputError('');
-    const specs: DroneConnectSpec[] = rows.map((row, index) => ({
-      drone_id: ids[index], plugin_id: row.pluginId || undefined, config: row.config,
-    }));
-    connect({ drones: specs, replace });
-  }
-
-  return <Modal title="服务与连接" onClose={close} footer={<>
-    <button disabled={disabled} onClick={refresh}>刷新遥测</button>
-    <button disabled={disabled} onClick={() => { setInputError(''); connect({ replace }); }}>连接默认仿真机群</button>
-    <button className="primary" disabled={disabled || (!rows.length && !replace)} onClick={submit}>连接机群</button>
-  </>}>
-    <fieldset disabled={disabled}>
-      <div className="field-row">
-        <button onClick={() => setRows(previous => [...previous, newConnectionRow()])}>新增无人机</button>
-        <button disabled={!drones.length} onClick={() => {
-          setInputError('');
-          setRows(drones.map(drone => ({ ...newConnectionRow(), id: drone.drone_id,
-            pluginId: plugins.some(plugin => plugin.id === drone.adapter_type) ? drone.adapter_type! : '',
-          })));
-        }}>载入当前机群</button>
-        <label className="check"><input type="checkbox" checked={replace} onChange={event => setReplace(event.target.checked)} />替换当前机群</label>
-      </div>
-      {rows.map((row, index) => {
-        const plugin = plugins.find(entry => entry.id === row.pluginId);
-        const schema = plugin?.config_json_schema;
-        const properties = Object.fromEntries(Object.entries(schema?.properties ?? {}).filter(([name]) => name !== 'drone_id'));
-        return <section className="connection-row" key={row.key} aria-label={'无人机配置 ' + (index + 1)}>
-          <div className="field-row">
-            <label className="field">无人机 ID<input value={row.id} onChange={event => edit(row.key, { id: event.target.value })} /></label>
-            <label className="field">适配器<select value={row.pluginId}
-              onChange={event => edit(row.key, { pluginId: event.target.value, config: {} })}>
-              <option value="">沿用当前或平台默认</option>
-              {plugins.map(entry => <option key={entry.id} value={entry.id}>{entry.name || entry.id}</option>)}
-            </select></label>
-            <button className="danger-text" onClick={() => setRows(previous => previous.filter(entry => entry.key !== row.key))}>删除行</button>
-          </div>
-          {plugin && Object.keys(properties).length > 0 && <details onToggle={event => edit(row.key, { advanced: event.currentTarget.open })}>
-            <summary>适配器配置</summary>
-            {row.advanced && <SchemaForm plugin={{ ...plugin, config_json_schema: { ...schema, properties,
-              required: schema?.required?.filter((name: string) => name !== 'drone_id') } }} populateDefaults={false}
-              value={row.config} onChange={config => edit(row.key, { config })} idPrefix={'adapter-' + row.key} />}
-          </details>}
-        </section>;
-      })}
-    </fieldset>
-    {(inputError || error) && <p className="danger-text" role="alert">{inputError || error}</p>}
   </Modal>;
 }

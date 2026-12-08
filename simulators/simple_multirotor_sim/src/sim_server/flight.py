@@ -13,6 +13,7 @@ DROP_PAYLOAD = "DROP_PAYLOAD"
 CARGO_DROPPER = "cargo_dropper"
 CACHE_LIMIT = 200
 VERTICAL_TOLERANCE = 0.3
+DEADMAN_SEC = 0.6
 
 
 class Params(BaseModel):
@@ -47,6 +48,17 @@ class Hover(Params):
 
 class ReturnHome(Params):
     return_altitude: float | None = Field(default=None, gt=0)
+
+
+class ManualControl(Params):
+    forward_mps: float = Field(0.0, ge=-3.5, le=3.5)
+    right_mps: float = Field(0.0, ge=-3.5, le=3.5)
+    up_mps: float = Field(0.0, ge=-1.6, le=2.2)
+    yaw_rate_rps: float = Field(0.0, ge=-2.0, le=2.0)
+
+    @property
+    def moving(self) -> bool:
+        return any((self.forward_mps, self.right_mps, self.up_mps, self.yaw_rate_rps))
 
 
 class GroundPose(Params):
@@ -105,6 +117,9 @@ class Drone:
     velocity: Position = (0.0, 0.0, 0.0)
     battery_pct: float = 100.0
     motion: Motion | None = None
+    manual: ManualControl | None = None
+    manual_until: float = 0.0
+    touchdown_sec: float = 0.0
     terminal: OrderedDict[str, Command] = field(default_factory=OrderedDict)
 
     @property
@@ -160,7 +175,9 @@ class Fleet:
         motion = drone.motion
         return {
             "drone_id": drone.drone_id,
-            "status": ("RTL" if motion.skill == "RTL" else "EXECUTING") if motion else drone.resting_status,
+            "status": ("RTL" if motion.skill == "RTL" else "EXECUTING") if motion else (
+                "MANUAL" if drone.manual is not None and drone.position[2] > 0.05 else drone.resting_status
+            ),
             "pose": self._pose(drone),
             "battery_pct": drone.battery_pct,
             "active_cmd_id": motion.command.cmd_id if motion else None,
@@ -196,6 +213,7 @@ class Fleet:
             else:
                 self._terminal(drone, command, "FAILED", "无人机已有运行中指令")
                 return command
+        self._release_manual(drone)
         if motion is None:
             self._terminal(drone, command, "SUCCEEDED")
         else:
@@ -211,18 +229,78 @@ class Fleet:
         # 终态恰好先到时，飞机若已静止也可以安全交接。
         return terminal is not None and terminal.status in {"SUCCEEDED", "PREEMPTED"}
 
-    def emergency_stop(self, drone: Drone, mode: Literal["HOVER", "RTL"]) -> None:
+    def emergency_stop(
+        self, drone: Drone, mode: Literal["HOVER", "RTL"], *, pending_cmd_ids: list[str] | None = None,
+    ) -> None:
+        self._release_manual(drone)
         if drone.motion is not None:
             self._stop(drone, "PREEMPTED")
+        for cmd_id in pending_cmd_ids or ():
+            # 急停先于在途启动包到达时，仍以同一 ID 的终态拒绝后续启动。
+            if self.query(drone, cmd_id) is None:
+                self._terminal(drone, Command(cmd_id=cmd_id), "PREEMPTED")
         drone.velocity = (0.0, 0.0, 0.0)
         if mode == "RTL":
             drone.motion = self._build_motion(drone, Command(cmd_id=uuid4().hex), "RTL", {})
 
+    @staticmethod
+    def _release_manual(drone: Drone) -> None:
+        if drone.manual is not None:
+            drone.manual = None
+            drone.velocity = (0.0, 0.0, 0.0)
+        drone.touchdown_sec = 0.0
+
+    def set_manual_control(self, drone_id: str, control: ManualControl) -> None:
+        drone = self.drones[drone_id]
+        if not control.moving:
+            self._release_manual(drone)
+            return
+        if drone.motion is not None:
+            self._stop(drone, "PREEMPTED")
+        drone.manual = control
+        drone.manual_until = self.sim_time + DEADMAN_SEC
+
+    def _advance_manual(self, drone: Drone, control: ManualControl, dt: float) -> None:
+        x, y, z = drone.position
+        grounded = z <= 0.05
+        if grounded and control.up_mps < 0:
+            drone.touchdown_sec += dt
+            if drone.touchdown_sec >= DEADMAN_SEC - 1e-9:
+                drone.position = (x, y, 0.0)
+                self._release_manual(drone)
+                return
+        else:
+            drone.touchdown_sec = 0.0
+        if grounded:
+            vx = vy = 0.0
+        else:
+            c, s = cos(drone.yaw), sin(drone.yaw)
+            vx = control.forward_mps * c + control.right_mps * s
+            vy = control.forward_mps * s - control.right_mps * c
+            # 摇杆右偏航为顺时针，ENU 偏航角逆时针为正。
+            yaw = drone.yaw - control.yaw_rate_rps * dt
+            drone.yaw = atan2(sin(yaw), cos(yaw))
+        up = control.up_mps if not grounded or control.up_mps >= 0.2 else 0.0
+        nx, ny, nz = x + vx * dt, y + vy * dt, max(0.01 if z > 0 else 0.0, z + up * dt)
+        if self.geofence_bounds is not None:
+            left, bottom, right, top = self.geofence_bounds
+            nx, ny = min(right, max(left, nx)), min(top, max(bottom, ny))
+        nz = min(self.max_altitude if self.max_altitude is not None else 50.0, nz)
+        drone.position = (nx, ny, nz)
+        drone.velocity = ((nx - x) / dt, (ny - y) / dt, (nz - z) / dt)
+
     def step(self, dt: float) -> None:
+        previous = self.sim_time
         self.sim_time += dt
         for drone in self.drones.values():
             if drone.motion is not None:
                 self._advance(drone, drone.motion, dt)
+            elif drone.manual is not None:
+                active_dt = min(dt, drone.manual_until - previous)
+                if active_dt > 0:
+                    self._advance_manual(drone, drone.manual, active_dt)
+                if self.sim_time >= drone.manual_until:
+                    self._release_manual(drone)
             if drone.position[2] > 0:
                 drone.battery_pct = max(0.0, drone.battery_pct - 0.08 * dt)
 

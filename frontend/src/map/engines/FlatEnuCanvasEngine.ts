@@ -209,7 +209,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', { kind: 'drone', id: drone.drone_id }, drone.status !== 'OFFLINE');
   }
   private buildGrid() {
-    const bounds = siteGrid(this.scene?.frame);
+    const bounds = siteGrid(this.scene?.frame, this.scene?.gridStep);
     const signature = JSON.stringify([originOf(this.scene), bounds]);
     if (this.gridGeometry?.signature === signature) return;
     const { step, left, right, bottom, top } = bounds;

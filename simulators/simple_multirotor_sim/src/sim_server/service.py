@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, WebSocket
 from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketDisconnect
 
-from .flight import Command, Drone, DroneConfiguration, Fleet, FleetDroneConfiguration, Position
+from .flight import Command, Drone, DroneConfiguration, Fleet, FleetDroneConfiguration, ManualControl, Position
 
 PHYSICS_PERIOD = 1 / 20
 TELEMETRY_PERIOD = 1 / 5
@@ -27,6 +27,7 @@ class ExecuteRequest(CommandId):
 
 class EmergencyRequest(BaseModel):
     mode: Literal["HOVER", "RTL"]
+    pending_cmd_ids: list[str] = Field(default_factory=list)
 
 
 class FleetConfiguration(BaseModel):
@@ -116,9 +117,15 @@ def create_app(
             raise HTTPException(404, f"未知指令 {cmd_id}")
         return command
 
+    @app.post("/drones/{drone_id}/manual_control")
+    async def manual_control(drone_id: str, request: ManualControl) -> dict[str, bool]:
+        require_drone(drone_id)
+        fleet.set_manual_control(drone_id, request)
+        return {"accepted": True}
+
     @app.post("/drones/{drone_id}/emergency_stop")
     async def stop(drone_id: str, request: EmergencyRequest) -> dict[str, bool]:
-        fleet.emergency_stop(require_drone(drone_id), request.mode)
+        fleet.emergency_stop(require_drone(drone_id), request.mode, pending_cmd_ids=request.pending_cmd_ids)
         return {"accepted": True}
 
     @app.websocket("/ws/telemetry")

@@ -44,6 +44,17 @@ class ReturnHome(Params):
     return_altitude: float | None = Field(default=None, gt=0)
 
 
+class ManualControl(Params):
+    forward_mps: float = Field(0.0, ge=-3.5, le=3.5)
+    right_mps: float = Field(0.0, ge=-3.5, le=3.5)
+    up_mps: float = Field(0.0, ge=-1.6, le=2.2)
+    yaw_rate_rps: float = Field(0.0, ge=-2.0, le=2.0)
+
+    @property
+    def moving(self) -> bool:
+        return any((self.forward_mps, self.right_mps, self.up_mps, self.yaw_rate_rps))
+
+
 class GroundPose(Params):
     x: float
     y: float
@@ -84,6 +95,7 @@ class ExecuteRequest(CommandId):
 
 class EmergencyRequest(BaseModel):
     mode: StopMode
+    pending_cmd_ids: list[str] = Field(default_factory=list)
 
 
 class Command(BaseModel):

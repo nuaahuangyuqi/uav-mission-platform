@@ -42,7 +42,9 @@ def test_planner_task_binding(client: TestClient) -> None:
         return {entry["id"] for entry in response.json()["planner"]}
 
     search_planners = {"greedy_event_planner", "fov_obstacle_planner"}
-    assert planners({}) == search_planners | {"cargo_search_delivery_planner", "other_planner"}
+    assert planners({}) == search_planners | {
+        "cargo_search_delivery_planner", "recon_confirm_delivery_planner", "other_planner",
+    }
     assert planners({"task_id": "search_and_inspect"}) == search_planners
     assert planners({"task_id": "another_task", "mode": "outdoor"}) == set()
     assert planners({"task_id": "another_task", "mode": "indoor"}) == {"other_planner"}
